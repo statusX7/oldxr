@@ -110,7 +110,14 @@ func TestMultiBufferReadAllToByte(t *testing.T) {
 		}
 	}
 	{
-		const dat = "data/test_MultiBufferReadAllToByte.dat"
+		// The source distribution may omit the upstream data directory. Keep
+		// this real-file read test self-contained and deterministic.
+		dat := t.TempDir() + "/test_MultiBufferReadAllToByte.dat"
+		fixture := make([]byte, 3*Size+17)
+		for i := range fixture {
+			fixture[i] = byte(i * 31)
+		}
+		common.Must(os.WriteFile(dat, fixture, 0600))
 		f, err := os.Open(dat)
 		common.Must(err)
 

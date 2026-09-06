@@ -1,6 +1,7 @@
 package mydispatcher
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 
@@ -73,8 +74,25 @@ func (r *SizeStatReader) Interrupt() {
 }
 
 func (w *SizeStatWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
-	w.Counter.Add(int64(mb.Len()))
-	return w.Writer.WriteMultiBuffer(mb)
+	_, err := w.WriteMultiBufferCounted(mb)
+	return err
+}
+
+var errUncountedWriter = errors.New("写入器不支持精确字节计数")
+
+// WriteMultiBufferCounted charges only what the next layer accepted, even
+// when it returns an error. Pipe admission does not imply remote delivery.
+func (w *SizeStatWriter) WriteMultiBufferCounted(mb buf.MultiBuffer) (int64, error) {
+	writer, ok := w.Writer.(buf.CountedWriter)
+	if !ok {
+		buf.ReleaseMulti(mb)
+		return 0, errUncountedWriter
+	}
+	n, err := writer.WriteMultiBufferCounted(mb)
+	if n > 0 {
+		w.Counter.Add(n)
+	}
+	return n, err
 }
 
 func (w *SizeStatWriter) Close() error {

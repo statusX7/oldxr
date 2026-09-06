@@ -134,19 +134,27 @@ func (p *pipe) writeMultiBufferInternal(mb buf.MultiBuffer) error {
 }
 
 func (p *pipe) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	_, err := p.WriteMultiBufferCounted(mb)
+	return err
+}
+
+func (p *pipe) WriteMultiBufferCounted(mb buf.MultiBuffer) (int64, error) {
 	if mb.IsEmpty() {
-		return nil
+		buf.ReleaseMulti(mb)
+		return 0, nil
 	}
 
 	if p.option.onTransmission != nil {
 		mb = p.option.onTransmission(mb)
 	}
+	// Capture before enqueueing: a reader may already own/release mb on return.
+	accepted := int64(mb.Len())
 
 	for {
 		err := p.writeMultiBufferInternal(mb)
 		if err == nil {
 			p.readSignal.Signal()
-			return nil
+			return accepted, nil
 		}
 
 		if err == errSlowDown {
@@ -154,24 +162,25 @@ func (p *pipe) WriteMultiBuffer(mb buf.MultiBuffer) error {
 
 			// Yield current goroutine. Hopefully the reading counterpart can pick up the payload.
 			runtime.Gosched()
-			return nil
+			return accepted, nil
 		}
 
 		if err == errBufferFull && p.option.discardOverflow {
 			buf.ReleaseMulti(mb)
-			return nil
+			return 0, nil
 		}
 
 		if err != errBufferFull {
 			buf.ReleaseMulti(mb)
 			p.readSignal.Signal()
-			return err
+			return 0, err
 		}
 
 		select {
 		case <-p.writeSignal.Wait():
 		case <-p.done.Wait():
-			return io.ErrClosedPipe
+			buf.ReleaseMulti(mb)
+			return 0, io.ErrClosedPipe
 		}
 	}
 }

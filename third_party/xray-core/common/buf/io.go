@@ -31,6 +31,14 @@ type Writer interface {
 	WriteMultiBuffer(MultiBuffer) error
 }
 
+// CountedWriter reports bytes accepted by the next layer, including a partial
+// write followed by an error. It takes ownership of all input buffers. For a
+// pipe, acceptance means enqueueing, not delivery or acknowledgment by a peer.
+type CountedWriter interface {
+	Writer
+	WriteMultiBufferCounted(MultiBuffer) (int64, error)
+}
+
 // WriteAllBytes ensures all bytes are written into the given writer.
 func WriteAllBytes(writer io.Writer, payload []byte, c stats.Counter) error {
 	wc := 0

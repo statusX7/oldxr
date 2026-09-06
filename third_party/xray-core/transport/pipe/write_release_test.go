@@ -20,8 +20,15 @@ func TestPipeBlockedWriteReleasesInput(t *testing.T) {
 	}
 	mb := buf.MergeBytes(nil, []byte("pending"))
 	pending := mb[0]
-	completed := make(chan error, 1)
-	go func() { completed <- writer.WriteMultiBuffer(mb) }()
+	type result struct {
+		n   int64
+		err error
+	}
+	completed := make(chan result, 1)
+	go func() {
+		n, err := writer.WriteMultiBufferCounted(mb)
+		completed <- result{n: n, err: err}
+	}()
 	// Observe this test's writer blocked in select, not merely scheduled. This
 	// makes the close-during-full branch deterministic without a runtime hook.
 	blocked := false
@@ -48,9 +55,9 @@ func TestPipeBlockedWriteReleasesInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case err := <-completed:
-		if !errors.Is(err, io.ErrClosedPipe) {
-			t.Fatalf("pending write error=%v", err)
+	case outcome := <-completed:
+		if outcome.n != 0 || !errors.Is(outcome.err, io.ErrClosedPipe) {
+			t.Fatalf("pending write n=%d error=%v", outcome.n, outcome.err)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("pending write did not terminate")

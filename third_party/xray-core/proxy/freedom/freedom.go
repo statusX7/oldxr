@@ -112,15 +112,30 @@ func (r *directActivityReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 }
 
 type directActivityWriter struct {
-	writer buf.Writer
+	writer buf.CountedWriter
 	timer  signal.ActivityUpdater
 }
 
 func (w *directActivityWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	_, err := w.WriteMultiBufferCounted(mb)
+	return err
+}
+
+func (w *directActivityWriter) WriteMultiBufferCounted(mb buf.MultiBuffer) (int64, error) {
 	if !mb.IsEmpty() {
 		w.timer.Update()
 	}
-	return w.writer.WriteMultiBuffer(mb)
+	return w.writer.WriteMultiBufferCounted(mb)
+}
+
+func newDirectActivityWriter(conn stat.Connection, timer signal.ActivityUpdater) *directActivityWriter {
+	writer, ok := buf.NewWriter(conn).(buf.CountedWriter)
+	if !ok {
+		// A custom connection may implement only the legacy buf.Writer. Keep its
+		// net.Conn.Write semantics (TLS/proxy framing included) and exact count.
+		writer = &buf.SequentialWriter{Writer: conn}
+	}
+	return &directActivityWriter{writer: writer, timer: timer}
 }
 
 // OpenDirect implements proxy.DirectOutbound for TCP freedom connections.
@@ -175,10 +190,7 @@ func (h *Handler) OpenDirect(ctx context.Context, destination net.Destination, d
 		reader: buf.NewReader(conn),
 		timer:  timer,
 	}
-	writer := &directActivityWriter{
-		writer: buf.NewWriter(conn),
-		timer:  timer,
-	}
+	writer := newDirectActivityWriter(conn, timer)
 	link := transport.NewDirectLink(reader, writer, func() error {
 		cancel()
 		return conn.Close()

@@ -20,15 +20,65 @@ type BufferToBytesWriter struct {
 
 // WriteMultiBuffer implements Writer. This method takes ownership of the given buffer.
 func (w *BufferToBytesWriter) WriteMultiBuffer(mb MultiBuffer) error {
-	defer ReleaseMulti(mb)
+	_, err := w.WriteMultiBufferCounted(mb)
+	return err
+}
 
-	size := mb.Len()
+var errInvalidWriteCount = newError("写入字节计数无效")
+
+// writeAllCounted preserves stream order even for a writer returning a short
+// write without an error. Datagram writers must not use this retrying helper.
+func writeAllCounted(writer io.Writer, payload []byte) (int64, error) {
+	var accepted int64
+	for len(payload) > 0 {
+		n, err := writer.Write(payload)
+		if n < 0 || n > len(payload) {
+			return accepted, errInvalidWriteCount
+		}
+		accepted += int64(n)
+		if err != nil {
+			return accepted, err
+		}
+		if n == 0 {
+			return accepted, io.ErrShortWrite
+		}
+		payload = payload[n:]
+	}
+	return accepted, nil
+}
+
+// WriteMultiBufferCounted implements CountedWriter.
+func (w *BufferToBytesWriter) WriteMultiBufferCounted(mb MultiBuffer) (accepted int64, err error) {
+	defer ReleaseMulti(mb)
+	defer func() {
+		if w.counter != nil {
+			w.counter.Add(accepted)
+		}
+	}()
+
+	size := int64(mb.Len())
 	if size == 0 {
-		return nil
+		return 0, nil
 	}
 
 	if len(mb) == 1 {
-		return WriteAllBytes(w.Writer, mb[0].Bytes(), w.counter)
+		return writeAllCounted(w.Writer, mb[0].Bytes())
+	}
+
+	// Keep the standard library's vectored socket path. Arbitrary wrappers must
+	// go through their own Write; net.Buffers' generic fallback assumes that
+	// every short write includes an error and can otherwise reorder stream data.
+	switch w.Writer.(type) {
+	case *net.TCPConn, *net.UnixConn:
+	default:
+		for _, b := range mb {
+			n, writeErr := writeAllCounted(w.Writer, b.Bytes())
+			accepted += n
+			if writeErr != nil {
+				return accepted, writeErr
+			}
+		}
+		return accepted, nil
 	}
 
 	if cap(w.cache) < len(mb) {
@@ -47,22 +97,14 @@ func (w *BufferToBytesWriter) WriteMultiBuffer(mb MultiBuffer) error {
 	}()
 
 	nb := net.Buffers(bs)
-	wc := int64(0)
-	defer func() {
-		if w.counter != nil {
-			w.counter.Add(wc)
-		}
-	}()
-	for size > 0 {
-		n, err := nb.WriteTo(w.Writer)
-		wc += n
-		if err != nil {
-			return err
-		}
-		size -= int32(n)
+	n, writeErr := nb.WriteTo(w.Writer)
+	if n < 0 || n > size {
+		return 0, errInvalidWriteCount
 	}
-
-	return nil
+	if writeErr == nil && n != size {
+		writeErr = io.ErrShortWrite
+	}
+	return n, writeErr
 }
 
 // ReadFrom implements io.ReaderFrom.
@@ -227,16 +269,43 @@ type SequentialWriter struct {
 
 // WriteMultiBuffer implements Writer.
 func (w *SequentialWriter) WriteMultiBuffer(mb MultiBuffer) error {
-	mb, err := WriteMultiBuffer(w.Writer, mb)
-	ReleaseMulti(mb)
+	_, err := w.WriteMultiBufferCounted(mb)
 	return err
+}
+
+// WriteMultiBufferCounted preserves one Write per buffer, including datagrams.
+// A partial write is charged exactly once and its tail is never sent separately.
+func (w *SequentialWriter) WriteMultiBufferCounted(mb MultiBuffer) (int64, error) {
+	defer ReleaseMulti(mb)
+	var accepted int64
+	for _, b := range mb {
+		payload := b.Bytes()
+		n, err := w.Writer.Write(payload)
+		if n < 0 || n > len(payload) {
+			return accepted, errInvalidWriteCount
+		}
+		accepted += int64(n)
+		if err != nil {
+			return accepted, err
+		}
+		if n != len(payload) {
+			return accepted, io.ErrShortWrite
+		}
+	}
+	return accepted, nil
 }
 
 type noOpWriter byte
 
-func (noOpWriter) WriteMultiBuffer(b MultiBuffer) error {
+func (w noOpWriter) WriteMultiBuffer(b MultiBuffer) error {
+	_, err := w.WriteMultiBufferCounted(b)
+	return err
+}
+
+func (noOpWriter) WriteMultiBufferCounted(b MultiBuffer) (int64, error) {
+	n := int64(b.Len())
 	ReleaseMulti(b)
-	return nil
+	return n, nil
 }
 
 func (noOpWriter) Write(b []byte) (int, error) {
