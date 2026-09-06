@@ -21,12 +21,15 @@ func TestRateWriterHonorsCanceledContext(t *testing.T) {
 	underlying := new(testBufferWriter)
 	bucket := rate.NewLimiter(100, 4)
 	writer := New().RateWriterContext(ctx, underlying, bucket)
-	mb := buf.MultiBuffer{buf.FromBytes(make([]byte, 8))}
+	buffer := buf.New()
+	_, _ = buffer.Write(make([]byte, 8))
+	mb := buf.MultiBuffer{buffer}
 	if err := writer.WriteMultiBuffer(mb); err == nil {
-		buf.ReleaseMulti(mb)
 		t.Fatal("WriteMultiBuffer succeeded with canceled context")
 	}
-	buf.ReleaseMulti(mb)
+	if !buffer.IsEmpty() {
+		t.Fatal("canceled writer retained its input buffer")
+	}
 	if got := atomic.LoadInt32(&underlying.calls); got != 0 {
 		t.Fatalf("underlying calls = %d, want 0", got)
 	}

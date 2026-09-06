@@ -107,6 +107,11 @@ func (l *DirectLink) Close() error {
 		return nil
 	}
 	l.closeOnce.Do(func() {
+		// Cancel an optional quota wait without calling a generic writer Close
+		// (which may flush). Only closeFunc owns this link's socket lifetime.
+		if waiter, ok := l.Writer.(interface{ CancelWriteWait() }); ok {
+			waiter.CancelWriteWait()
+		}
 		if l.closeFunc != nil {
 			l.closeErr = l.closeFunc()
 		}

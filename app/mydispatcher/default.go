@@ -301,11 +301,12 @@ func getOrRegisterCounter(manager stats.Manager, name string) (stats.Counter, er
 }
 
 func (d *DefaultDispatcher) wrapUserWriter(_ context.Context, writer buf.Writer, bucket *rate.Limiter, speedLimited bool, counter stats.Counter) buf.Writer {
-	if speedLimited {
-		writer = d.Limiter.RateWriter(writer, bucket)
-	}
 	if counter != nil {
 		writer = &SizeStatWriter{Counter: counter, Writer: writer}
+	}
+	if speedLimited {
+		// A canceled quota wait must not charge bytes it never forwarded.
+		writer = d.Limiter.RateWriter(writer, bucket)
 	}
 	return writer
 }

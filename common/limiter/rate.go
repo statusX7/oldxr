@@ -13,6 +13,7 @@ type Writer struct {
 	writer  buf.Writer
 	limiter *rate.Limiter
 	ctx     context.Context
+	cancel  context.CancelFunc
 }
 
 type Reader struct {
@@ -29,10 +30,14 @@ func (l *Limiter) RateWriterContext(ctx context.Context, writer buf.Writer, limi
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// The writer can outlive the request context while a queued tail drains.
+	// Its explicit Close/Interrupt must still cancel an outstanding quota wait.
+	ctx, cancel := context.WithCancel(ctx)
 	return &Writer{
 		writer:  writer,
 		limiter: limiter,
 		ctx:     ctx,
+		cancel:  cancel,
 	}
 }
 
@@ -64,11 +69,26 @@ func (r *Reader) Interrupt() {
 }
 
 func (w *Writer) Close() error {
+	w.CancelWriteWait()
 	return common.Close(w.writer)
+}
+
+func (w *Writer) Interrupt() {
+	w.CancelWriteWait()
+	common.Interrupt(w.writer)
+}
+
+// CancelWriteWait ends only quota waiting. It does not flush or close the
+// underlying writer, whose socket may have a separate owner.
+func (w *Writer) CancelWriteWait() {
+	if w.cancel != nil {
+		w.cancel()
+	}
 }
 
 func (w *Writer) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	if err := waitRateLimit(w.ctx, w.limiter, int(mb.Len())); err != nil {
+		buf.ReleaseMulti(mb)
 		return err
 	}
 	return w.writer.WriteMultiBuffer(mb)
