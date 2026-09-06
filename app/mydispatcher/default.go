@@ -300,9 +300,9 @@ func getOrRegisterCounter(manager stats.Manager, name string) (stats.Counter, er
 	return counter, err
 }
 
-func (d *DefaultDispatcher) wrapUserWriter(_ context.Context, writer buf.Writer, bucket *rate.Limiter, speedLimited bool, counter stats.Counter) buf.Writer {
+func (d *DefaultDispatcher) wrapUserWriter(_ context.Context, writer buf.Writer, bucket *rate.Limiter, speedLimited bool, counter stats.Counter, runtime *userFlowRuntime) buf.Writer {
 	if counter != nil {
-		writer = &SizeStatWriter{Counter: counter, Writer: writer}
+		writer = &SizeStatWriter{Counter: counter, Writer: writer, runtime: runtime}
 	}
 	if speedLimited {
 		// A canceled quota wait must not charge bytes it never forwarded.
@@ -311,9 +311,9 @@ func (d *DefaultDispatcher) wrapUserWriter(_ context.Context, writer buf.Writer,
 	return writer
 }
 
-func (d *DefaultDispatcher) wrapUserReader(ctx context.Context, reader buf.Reader, bucket *rate.Limiter, speedLimited bool, counter stats.Counter) buf.Reader {
+func (d *DefaultDispatcher) wrapUserReader(ctx context.Context, reader buf.Reader, bucket *rate.Limiter, speedLimited bool, counter stats.Counter, runtime *userFlowRuntime) buf.Reader {
 	if counter != nil {
-		reader = &SizeStatReader{Counter: counter, Reader: reader}
+		reader = &SizeStatReader{Counter: counter, Reader: reader, runtime: runtime}
 	}
 	if speedLimited {
 		reader = d.Limiter.RateReaderContext(ctx, reader, bucket)
@@ -453,8 +453,8 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network, sn
 		common.Interrupt(inboundLink.Reader)
 		return nil, nil, err
 	}
-	inboundLink.Writer = d.wrapUserWriter(ctx, inboundLink.Writer, io.bucket, io.speedLimited, io.uplinkCounter)
-	outboundLink.Writer = d.wrapUserWriter(ctx, outboundLink.Writer, io.bucket, io.speedLimited, io.downlinkCounter)
+	inboundLink.Writer = d.wrapUserWriter(ctx, inboundLink.Writer, io.bucket, io.speedLimited, io.uplinkCounter, io.runtime)
+	outboundLink.Writer = d.wrapUserWriter(ctx, outboundLink.Writer, io.bucket, io.speedLimited, io.downlinkCounter, io.runtime)
 	lifecycle := newUserConnectionLifecycle(io, 2)
 	inboundLink.Writer = &lifecycleWriter{Writer: inboundLink.Writer, lifecycle: lifecycle}
 	outboundLink.Writer = &lifecycleWriter{Writer: outboundLink.Writer, lifecycle: lifecycle}
@@ -819,8 +819,8 @@ func (d *DefaultDispatcher) DispatchDirect(ctx context.Context, destination net.
 	}
 
 	directLink.SetFlow(userIO)
-	directLink.Writer = d.wrapUserWriter(ctx, directLink.Writer, userIO.bucket, userIO.speedLimited, userIO.uplinkCounter)
-	directLink.Reader = d.wrapUserReader(ctx, directLink.Reader, userIO.bucket, userIO.speedLimited, userIO.downlinkCounter)
+	directLink.Writer = d.wrapUserWriter(ctx, directLink.Writer, userIO.bucket, userIO.speedLimited, userIO.uplinkCounter, userIO.runtime)
+	directLink.Reader = d.wrapUserReader(ctx, directLink.Reader, userIO.bucket, userIO.speedLimited, userIO.downlinkCounter, userIO.runtime)
 	recordAccess(ctx, selection)
 	directDispatchSuccess.Add(1)
 	return directLink, replayReader, nil

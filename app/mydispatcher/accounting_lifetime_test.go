@@ -2,9 +2,12 @@ package mydispatcher
 
 import (
 	"context"
+	"errors"
+	"io"
 	"testing"
 	"time"
 
+	corestats "github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/transport"
@@ -74,7 +77,7 @@ func TestUserRetirementWaitsForAcceptedIO(t *testing.T) {
 					t.Fatal(err)
 				}
 				paused := &pausedAccountingReader{Reader: reader, accepted: accepted, resume: resume}
-				counted := dispatcher.wrapUserReader(context.Background(), paused, nil, false, counter)
+				counted := dispatcher.wrapUserReader(context.Background(), paused, nil, false, counter, runtime)
 				link := transport.NewDirectLink(counted, output, output.Close)
 				link.SetFlow(flow)
 				closeFlow = link.Close
@@ -85,7 +88,7 @@ func TestUserRetirementWaitsForAcceptedIO(t *testing.T) {
 				}()
 			} else {
 				paused := &pausedAccountingWriter{Writer: output, accepted: accepted, resume: resume}
-				counted := dispatcher.wrapUserWriter(context.Background(), paused, nil, false, counter)
+				counted := dispatcher.wrapUserWriter(context.Background(), paused, nil, false, counter, runtime)
 				if mode == "generic_write" {
 					lifecycle := newUserConnectionLifecycle(flow, 2)
 					first := &lifecycleWriter{Writer: counted, lifecycle: lifecycle}
@@ -143,5 +146,33 @@ func TestUserRetirementWaitsForAcceptedIO(t *testing.T) {
 				t.Fatal("drained I/O reference remained pinned")
 			}
 		})
+	}
+}
+
+type accountingNeverReader struct{ calls int }
+
+func (r *accountingNeverReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	r.calls++
+	return nil, nil
+}
+
+func TestAccountingCannotResurrectRetiredRuntime(t *testing.T) {
+	runtime := new(userFlowRuntime)
+	runtime.acquire()
+	runtime.release()
+	sink := &acceptedPrefixWriter{n: 8}
+	reader := new(accountingNeverReader)
+	counter := new(corestats.Counter)
+	writer := &SizeStatWriter{Writer: &buf.BufferToBytesWriter{Writer: sink}, Counter: counter, runtime: runtime}
+	input := buf.MergeBytes(nil, []byte("accepted"))
+	held := input[0]
+	n, err := writer.WriteMultiBufferCounted(input)
+	if n != 0 || !errors.Is(err, io.ErrClosedPipe) || sink.calls != 0 || !held.IsEmpty() {
+		t.Fatalf("retired write n=%d err=%v calls=%d retained=%d", n, err, sink.calls, held.Len())
+	}
+	mb, err := (&SizeStatReader{Reader: reader, Counter: counter, runtime: runtime}).ReadMultiBuffer()
+	buf.ReleaseMulti(mb)
+	if !errors.Is(err, io.ErrClosedPipe) || reader.calls != 0 || counter.Value() != 0 || runtime.active.Load() != 0 {
+		t.Fatalf("retired read err=%v calls=%d counter=%d refs=%d", err, reader.calls, counter.Value(), runtime.active.Load())
 	}
 }

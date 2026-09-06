@@ -2,6 +2,7 @@ package mydispatcher
 
 import (
 	"errors"
+	"io"
 	"sync"
 	"sync/atomic"
 
@@ -54,14 +55,22 @@ func (w *lifecycleWriter) Interrupt() {
 type SizeStatWriter struct {
 	Counter stats.Counter
 	Writer  buf.Writer
+	runtime *userFlowRuntime
 }
 
 type SizeStatReader struct {
 	Counter stats.Counter
 	Reader  buf.Reader
+	runtime *userFlowRuntime
 }
 
 func (r *SizeStatReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	if r.runtime != nil {
+		if !r.runtime.tryRetain() {
+			return nil, io.ErrClosedPipe
+		}
+		defer r.runtime.release()
+	}
 	mb, err := r.Reader.ReadMultiBuffer()
 	if !mb.IsEmpty() {
 		r.Counter.Add(int64(mb.Len()))
@@ -87,6 +96,15 @@ func (w *SizeStatWriter) WriteMultiBufferCounted(mb buf.MultiBuffer) (int64, err
 	if !ok {
 		buf.ReleaseMulti(mb)
 		return 0, errUncountedWriter
+	}
+	if w.runtime != nil {
+		if !w.runtime.tryRetain() {
+			buf.ReleaseMulti(mb)
+			return 0, io.ErrClosedPipe
+		}
+		// Close must still be able to unblock the I/O. Keep only the accounting
+		// reference alive, without waiting or holding a lock over the write.
+		defer w.runtime.release()
 	}
 	n, err := writer.WriteMultiBufferCounted(mb)
 	if n > 0 {

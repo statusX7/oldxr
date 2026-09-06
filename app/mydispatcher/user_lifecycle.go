@@ -13,6 +13,20 @@ func (r *userFlowRuntime) acquire() {
 	r.active.Add(1)
 }
 
+// tryRetain pins an existing flow while I/O and its accounting complete. It
+// cannot resurrect an idle runtime after retirement has removed its counters.
+func (r *userFlowRuntime) tryRetain() bool {
+	for {
+		active := r.active.Load()
+		if active <= 0 {
+			return false
+		}
+		if r.active.CompareAndSwap(active, active+1) {
+			return true
+		}
+	}
+}
+
 func (r *userFlowRuntime) release() {
 	for {
 		active := r.active.Load()

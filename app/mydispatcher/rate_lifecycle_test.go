@@ -34,7 +34,7 @@ func TestUserWriterDrainsTailAfterConnectionContextCancel(t *testing.T) {
 	underlying := new(tailBufferWriter)
 	dispatcher := &DefaultDispatcher{Limiter: limiter.New()}
 	bucket := rate.NewLimiter(1_000_000, 4)
-	writer := dispatcher.wrapUserWriter(ctx, underlying, bucket, true, nil)
+	writer := dispatcher.wrapUserWriter(ctx, underlying, bucket, true, nil, nil)
 	payload := buf.MultiBuffer{buf.FromBytes(make([]byte, 8))}
 
 	if err := writer.WriteMultiBuffer(payload); err != nil {
@@ -56,7 +56,7 @@ func TestUserWriterCanceledQuotaDoesNotChargeTraffic(t *testing.T) {
 		t.Fatal("initial token unavailable")
 	}
 	counter := new(stats.Counter)
-	writer := dispatcher.wrapUserWriter(context.Background(), underlying, bucket, true, counter)
+	writer := dispatcher.wrapUserWriter(context.Background(), underlying, bucket, true, counter, nil)
 	done := make(chan error, 1)
 	buffer := buf.New()
 	_, _ = buffer.Write([]byte{1})
@@ -83,7 +83,7 @@ func TestUserWriterGracefulCloseKeepsQueuedTail(t *testing.T) {
 	reader, output := pipe.New()
 	dispatcher := &DefaultDispatcher{Limiter: limiter.New()}
 	counter := new(stats.Counter)
-	writer := dispatcher.wrapUserWriter(context.Background(), output, rate.NewLimiter(rate.Inf, 4), true, counter)
+	writer := dispatcher.wrapUserWriter(context.Background(), output, rate.NewLimiter(rate.Inf, 4), true, counter, nil)
 	if err := writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("tail"))}); err != nil {
 		t.Fatal(err)
 	}
