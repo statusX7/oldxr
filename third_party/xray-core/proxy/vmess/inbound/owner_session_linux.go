@@ -704,7 +704,9 @@ func (s *ownerVMessSession) OnReadClosed(role owner.Role, conn owner.Conn) owner
 	if s.closed {
 		return owner.Close
 	}
-	s.idle.Update()
+	// EOF carries no payload. Inbound protocol termination may already have
+	// selected DownlinkOnly; its later TCP FIN must not refresh that policy.
+	// Both reactors deliver buffered data through OnTraffic before this event.
 	if role == owner.Inbound {
 		if len(s.sizePrefix) > 0 || s.wantWire > 0 || len(s.recordWire) > 0 || len(s.cachedWire) > 0 {
 			return owner.Close
