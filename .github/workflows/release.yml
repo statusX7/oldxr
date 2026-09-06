@@ -12,7 +12,7 @@ permissions:
   contents: write
 
 env:
-  GO_VERSION: 1.20.14
+  GO_VERSION: 1.27.0
 
 jobs:
   verify:
@@ -32,8 +32,13 @@ jobs:
           go mod verify
           (cd third_party/xray-core && go mod verify)
           (cd third_party/gnet && go mod verify)
+          (cd third_party/giouring && go mod verify)
           if grep -R -E 'github.com/statusX7/(oldxr-|xray-core-oldxr)' go.mod third_party/*/go.mod; then
             echo 'oldxr must not depend on deleted auxiliary GitHub repositories' >&2
+            exit 1
+          fi
+          if grep -R -E '^replace .*=> /' go.mod third_party/*/go.mod; then
+            echo '禁止使用绝对路径的 module replace' >&2
             exit 1
           fi
       - name: Test
