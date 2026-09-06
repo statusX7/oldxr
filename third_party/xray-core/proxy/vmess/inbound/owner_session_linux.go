@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/panjf2000/gnet/v2"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/features/routing"
@@ -82,24 +83,27 @@ type ownerVMessSession struct {
 	pendingWirePlain int
 	pendingWireEnd   bool
 
-	uploadReserved    bool
-	downloadReserved  bool
-	uploadCredit      owner.Reservation
-	downloadCredit    owner.Reservation
-	uploadWaiting     atomic.Bool
-	downloadWaiting   atomic.Bool
-	uploadTimer       *time.Timer
-	downloadTimer     *time.Timer
-	inboundReadDone   bool
-	requestEndPending bool
-	outboundEOF       bool
-	outboundReadDone  bool
-	responseEnded     bool
-	uploadWriteDone   bool
-	downloadWriteDone bool
-	uploadPaused      bool
-	downloadPaused    bool
-	closed            bool
+	uploadReserved     bool
+	downloadReserved   bool
+	uploadCredit       owner.Reservation
+	downloadCredit     owner.Reservation
+	uploadWaiting      atomic.Bool
+	downloadWaiting    atomic.Bool
+	uploadTimer        *time.Timer
+	downloadTimer      *time.Timer
+	inboundPhysicalEOF bool
+	uploadWakePending  bool
+	uploadWakeCallback gnet.AsyncCallback
+	inboundReadDone    bool
+	requestEndPending  bool
+	outboundEOF        bool
+	outboundReadDone   bool
+	responseEnded      bool
+	uploadWriteDone    bool
+	downloadWriteDone  bool
+	uploadPaused       bool
+	downloadPaused     bool
+	closed             bool
 }
 
 func newOwnerVMessSession(codec *encoding.OwnerBodyCodec, link *transport.DirectLink, flow transport.DirectFlow, timeouts policy.Timeout, pendingPlaintext, cachedWire []byte, inboundRead, inboundWrite []stats.Counter) *ownerVMessSession {
@@ -150,6 +154,30 @@ func (s *ownerVMessSession) finishRead(role owner.Role) owner.Action {
 		s.idle.SetTimeout(s.timeouts.UplinkOnly)
 	}
 	return s.finishWrites(owner.None)
+}
+
+// TCP EOF can overtake a queued protocol wake after ResumeRead. The backend
+// has drained its own input at EOF, but cachedWire may still hold whole records.
+// Classify the input only after parsing those records; pending output delays
+// FIN, not the start of the existing one-direction idle policy.
+func (s *ownerVMessSession) completeInboundEOF(action owner.Action) owner.Action {
+	if action != owner.None || s.closed {
+		return action
+	}
+	if s.inboundPhysicalEOF && !s.inboundReadDone {
+		if len(s.cachedWire) > 0 && !s.uploadPaused && !s.uploadWaiting.Load() && s.inbound != nil {
+			if action = s.processInbound(s.inbound); action != owner.None {
+				return action
+			}
+		}
+		if !s.inboundReadDone && len(s.cachedWire) == 0 && (s.inbound == nil || s.inbound.InboundBuffered() == 0) {
+			if len(s.sizePrefix) != 0 || s.wantWire != 0 || len(s.recordWire) != 0 {
+				return owner.Close
+			}
+			return s.finishRead(owner.Inbound)
+		}
+	}
+	return s.finishWrites(action)
 }
 
 // finishWrites is called only on the owner loop after protocol/quota progress.
@@ -271,9 +299,23 @@ func (s *ownerVMessSession) resumeUpload() bool {
 		}
 		s.uploadPaused = false
 		if len(s.cachedWire) > 0 {
-			_ = owner.WakeProtocolPending(s.inbound)
+			if s.uploadWakePending {
+				return true
+			}
+			if s.uploadWakeCallback == nil {
+				s.uploadWakeCallback = func(gnet.Conn, error) error {
+					// Wake callbacks run on the same owner after OnTraffic.
+					s.uploadWakePending = false
+					return nil
+				}
+			}
+			s.uploadWakePending = true
+			if err := s.inbound.Wake(s.uploadWakeCallback); err != nil {
+				s.uploadWakePending = false
+				return false
+			}
 		} else {
-			_ = s.inbound.Wake(nil)
+			return s.inbound.Wake(nil) == nil
 		}
 	}
 	return true
@@ -308,7 +350,7 @@ func (s *ownerVMessSession) resumeDownload() bool {
 			return false
 		}
 		s.downloadPaused = false
-		_ = s.outbound.Wake(nil)
+		return s.outbound.Wake(nil) == nil
 	}
 	return true
 }
@@ -340,6 +382,7 @@ func (s *ownerVMessSession) flushUpload() bool {
 	written, err := s.outbound.TryWrite(s.pendingUpload)
 	addVMessOwnerCounters(s.outboundWriteCounters, written)
 	if written > 0 {
+		s.idle.Update()
 		s.flow.AddUplink(int64(written))
 		s.pendingUpload = consumeVMessOwnerPending(s.pendingUpload, written)
 	}
@@ -371,6 +414,7 @@ func (s *ownerVMessSession) writeUpload(plaintext []byte) bool {
 	written, err := s.outbound.TryWrite(plaintext)
 	addVMessOwnerCounters(s.outboundWriteCounters, written)
 	if written > 0 {
+		s.idle.Update()
 		s.flow.AddUplink(int64(written))
 	}
 	if err != nil {
@@ -392,6 +436,7 @@ func (s *ownerVMessSession) flushDownload() bool {
 		written, err := s.inbound.TryWrite(s.pendingWire)
 		addVMessOwnerCounters(s.inboundWriteCounters, written)
 		if written > 0 {
+			s.idle.Update()
 			s.pendingWire = consumeVMessOwnerPending(s.pendingWire, written)
 		}
 		if err != nil {
@@ -450,6 +495,9 @@ func (s *ownerVMessSession) writeReservedDownload(plaintext []byte) bool {
 		}
 		written, err := s.inbound.TryWrite(wire)
 		addVMessOwnerCounters(s.inboundWriteCounters, written)
+		if written > 0 {
+			s.idle.Update()
+		}
 		if err != nil {
 			return false
 		}
@@ -567,6 +615,7 @@ func (s *ownerVMessSession) processInbound(conn owner.Conn) owner.Action {
 	if len(s.cachedWire) > 0 {
 		cached := s.cachedWire
 		s.cachedWire = nil
+		s.idle.Update()
 		done, err := s.consumeEncrypted(cached)
 		if err != nil {
 			return owner.Close
@@ -587,6 +636,9 @@ func (s *ownerVMessSession) processInbound(conn owner.Conn) owner.Action {
 		return owner.Close
 	}
 	addVMessOwnerCounters(s.inboundReadCounters, len(wire))
+	if len(wire) > 0 {
+		s.idle.Update()
+	}
 	done, err := s.consumeEncrypted(wire)
 	if err != nil {
 		return owner.Close
@@ -617,6 +669,9 @@ func (s *ownerVMessSession) finishResponse() owner.Action {
 	if len(wire) > 0 {
 		written, err := s.inbound.TryWrite(wire)
 		addVMessOwnerCounters(s.inboundWriteCounters, written)
+		if written > 0 {
+			s.idle.Update()
+		}
 		if err != nil {
 			return owner.Close
 		}
@@ -652,6 +707,9 @@ func (s *ownerVMessSession) processOutbound(conn owner.Conn) owner.Action {
 		return owner.Close
 	}
 	addVMessOwnerCounters(s.outboundReadCounters, len(plaintext))
+	if len(plaintext) > 0 {
+		s.idle.Update()
+	}
 	if !s.writeDownload(plaintext) {
 		return owner.Close
 	}
@@ -670,7 +728,7 @@ func (s *ownerVMessSession) OnOpen(role owner.Role, conn owner.Conn) {
 			_ = conn.Close()
 			return
 		}
-		if s.finishWrites(owner.None) == owner.Close {
+		if s.completeInboundEOF(owner.None) == owner.Close {
 			_ = conn.Close()
 		}
 		return
@@ -689,7 +747,7 @@ func (s *ownerVMessSession) OnOpen(role owner.Role, conn owner.Conn) {
 			return
 		}
 	}
-	if !s.flushDownload() || s.processInbound(conn) == owner.Close || s.finishResponse() == owner.Close || s.finishWrites(owner.None) == owner.Close {
+	if !s.flushDownload() || s.processInbound(conn) == owner.Close || s.finishResponse() == owner.Close || s.completeInboundEOF(owner.None) == owner.Close {
 		_ = conn.Close()
 	}
 }
@@ -698,7 +756,6 @@ func (s *ownerVMessSession) OnTraffic(role owner.Role, conn owner.Conn) owner.Ac
 	if s.closed {
 		return owner.Close
 	}
-	s.idle.Update()
 	if !s.flushUpload() || !s.flushDownload() {
 		return owner.Close
 	}
@@ -708,9 +765,9 @@ func (s *ownerVMessSession) OnTraffic(role owner.Role, conn owner.Conn) owner.Ac
 		}
 	}
 	if role == owner.Inbound {
-		return s.finishWrites(s.processInbound(conn))
+		return s.completeInboundEOF(s.processInbound(conn))
 	}
-	return s.finishWrites(s.processOutbound(conn))
+	return s.completeInboundEOF(s.processOutbound(conn))
 }
 
 func (s *ownerVMessSession) OnWritable(role owner.Role, _ owner.Conn) owner.Action {
@@ -721,15 +778,15 @@ func (s *ownerVMessSession) OnWritable(role owner.Role, _ owner.Conn) owner.Acti
 		if !s.flushUpload() {
 			return owner.Close
 		}
-		return s.finishWrites(owner.None)
+		return s.completeInboundEOF(owner.None)
 	}
 	if !s.flushDownload() {
 		return owner.Close
 	}
 	if s.outboundEOF {
-		return s.finishWrites(s.finishResponse())
+		return s.completeInboundEOF(s.finishResponse())
 	}
-	return s.finishWrites(owner.None)
+	return s.completeInboundEOF(owner.None)
 }
 
 func (s *ownerVMessSession) OnReadClosed(role owner.Role, conn owner.Conn) owner.Action {
@@ -738,18 +795,16 @@ func (s *ownerVMessSession) OnReadClosed(role owner.Role, conn owner.Conn) owner
 	}
 	// EOF carries no payload. Inbound protocol termination may already have
 	// selected DownlinkOnly; its later TCP FIN must not refresh that policy.
-	// Both reactors deliver buffered data through OnTraffic before this event.
+	// Owner-buffered bytes precede EOF, but protocol-private bytes may not.
 	if role == owner.Inbound {
-		if len(s.sizePrefix) > 0 || s.wantWire > 0 || len(s.recordWire) > 0 || len(s.cachedWire) > 0 {
-			return owner.Close
-		}
-		return s.finishRead(role)
+		s.inboundPhysicalEOF = true
+		return s.completeInboundEOF(owner.None)
 	}
 	s.outboundEOF = true
 	if action := s.processOutbound(conn); action == owner.Close {
 		return action
 	}
-	return s.finishWrites(s.finishResponse())
+	return s.completeInboundEOF(s.finishResponse())
 }
 
 func (s *ownerVMessSession) OnClose(role owner.Role, _ owner.Conn, _ error) {

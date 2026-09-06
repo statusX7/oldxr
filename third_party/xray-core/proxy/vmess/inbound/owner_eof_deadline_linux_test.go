@@ -123,3 +123,29 @@ func assertVMessOwnerClosedCount(t *testing.T, inbound, outbound *vmessOwnerTest
 		}
 	}
 }
+
+func TestOwnerVMessEmptyWakeDoesNotExtendHalfClose(t *testing.T) {
+	codec, _, _ := newVMessOwnerCodecForResponseTest(t)
+	synctest.Test(t, func(t *testing.T) {
+		in, out := new(vmessOwnerTestConn), new(vmessOwnerTestConn)
+		s := &ownerVMessSession{codec: codec, flow: new(vmessOwnerTestFlow), inbound: in, outbound: out,
+			timeouts: policy.Timeout{ConnectionIdle: time.Hour, DownlinkOnly: 300 * time.Second}}
+		s.idle.Start(time.Hour, s.expire)
+		defer s.idle.Stop()
+		if s.OnReadClosed(owner.Inbound, in) != owner.None || out.shutdownCalls != 1 {
+			t.Fatal("missing clean half-close")
+		}
+		for i := 0; i < 2; i++ {
+			time.Sleep(100 * time.Second)
+			if s.OnTraffic(owner.Inbound, in) != owner.None || s.OnTraffic(owner.Outbound, out) != owner.None {
+				t.Fatal("empty wake closed remaining direction")
+			}
+			if s.OnReadClosed(owner.Inbound, in) != owner.None || out.shutdownCalls != 1 {
+				t.Fatal("late physical EOF was not idempotent")
+			}
+		}
+		time.Sleep(100 * time.Second)
+		synctest.Wait()
+		assertVMessOwnerClosedCount(t, in, out, 1)
+	})
+}

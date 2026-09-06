@@ -40,6 +40,7 @@ type vmessOwnerTestConn struct {
 	shutdowns      int
 	shutdownCalls  int
 	shutdownError  error
+	wakeError      error
 }
 
 func (c *vmessOwnerTestConn) Write(p []byte) (int, error) {
@@ -142,6 +143,9 @@ func (c *vmessOwnerTestConn) Wake(callback gnet.AsyncCallback) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.wakes++
+	if c.wakeError != nil {
+		return c.wakeError
+	}
 	resumeWakeNoop := c.resumeWakeNoop
 	c.resumeWakeNoop = false
 	if callback != nil {
