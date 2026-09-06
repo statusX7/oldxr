@@ -82,24 +82,29 @@ type ownerVMessSession struct {
 	pendingWirePlain int
 	pendingWireEnd   bool
 
-	uploadReserved   bool
-	downloadReserved bool
-	uploadCredit     owner.Reservation
-	downloadCredit   owner.Reservation
-	uploadWaiting    atomic.Bool
-	downloadWaiting  atomic.Bool
-	uploadTimer      *time.Timer
-	downloadTimer    *time.Timer
-	inboundReadDone  bool
-	outboundEOF      bool
-	outboundReadDone bool
-	responseEnded    bool
-	uploadPaused     bool
-	downloadPaused   bool
-	closed           bool
+	uploadReserved    bool
+	downloadReserved  bool
+	uploadCredit      owner.Reservation
+	downloadCredit    owner.Reservation
+	uploadWaiting     atomic.Bool
+	downloadWaiting   atomic.Bool
+	uploadTimer       *time.Timer
+	downloadTimer     *time.Timer
+	inboundReadDone   bool
+	requestEndPending bool
+	outboundEOF       bool
+	outboundReadDone  bool
+	responseEnded     bool
+	uploadPaused      bool
+	downloadPaused    bool
+	closed            bool
 }
 
 func newOwnerVMessSession(codec *encoding.OwnerBodyCodec, link *transport.DirectLink, flow transport.DirectFlow, timeouts policy.Timeout, pendingPlaintext, cachedWire []byte, inboundRead, inboundWrite []stats.Counter) *ownerVMessSession {
+	state := codec.TakeRequestReadState()
+	if state.Prefix == nil {
+		state.Prefix = make([]byte, 0, codec.RequestSizeBytes())
+	}
 	return &ownerVMessSession{
 		codec:                 codec,
 		flow:                  flow,
@@ -108,7 +113,11 @@ func newOwnerVMessSession(codec *encoding.OwnerBodyCodec, link *transport.Direct
 		inboundWriteCounters:  inboundWrite,
 		outboundReadCounters:  link.ReadCounters,
 		outboundWriteCounters: link.WriteCounters,
-		sizePrefix:            make([]byte, 0, codec.RequestSizeBytes()),
+		sizePrefix:            state.Prefix,
+		recordWire:            state.Wire,
+		wantWire:              state.Size,
+		wantPadding:           state.Padding,
+		requestEndPending:     state.Done,
 		cachedWire:            cachedWire,
 		pendingUpload:         pendingPlaintext,
 		responseWire:          make([]byte, 0, 64*1024),
@@ -624,6 +633,18 @@ func (s *ownerVMessSession) OnOpen(role owner.Role, conn owner.Conn) {
 	}
 	s.inbound = conn
 	s.idle.Start(s.timeouts.ConnectionIdle, s.expire)
+	if s.requestEndPending {
+		s.requestEndPending = false
+		action := s.finishRead(owner.Inbound)
+		if s.timeouts.DownlinkOnly <= 0 {
+			// SetTimeout already expires both endpoints synchronously.
+			return
+		}
+		if action == owner.Close {
+			_ = conn.Close()
+			return
+		}
+	}
 	if !s.flushDownload() || s.processInbound(conn) == owner.Close {
 		_ = conn.Close()
 	}

@@ -24,6 +24,7 @@ type OwnerBodyCodec struct {
 	requestAuth    crypto.Authenticator
 	requestSize    crypto.ChunkSizeDecoder
 	requestPadding crypto.PaddingLengthGenerator
+	requestRead    OwnerRequestReadState
 
 	responseAuth    crypto.Authenticator
 	responseSize    crypto.ChunkSizeEncoder
@@ -37,6 +38,38 @@ type OwnerBodyCodec struct {
 }
 
 const ownerPaddingEntropySize = 4 * 1024
+
+// OwnerRequestReadState transfers a partially read record to the incremental
+// owner without decoding its authenticated length or consuming its nonce twice.
+// Prefix is undecoded; Size/ Padding describe an already decoded prefix. Wire
+// contains only encrypted bytes. The receiver exclusively owns these slices.
+type OwnerRequestReadState struct {
+	Prefix  []byte
+	Wire    []byte
+	Size    int
+	Padding int
+	Done    bool
+}
+
+// VMess standard records permit up to 2^14 wire bytes, independently of the
+// smaller chunks selected by this implementation's response writer.
+const ownerMaxRequestWireSize = 1 << 14
+
+func (c *OwnerBodyCodec) fillRequestWire(partial *[]byte, size int) error {
+	if size <= 0 || size > ownerMaxRequestWireSize || len(*partial) > size {
+		return io.ErrShortBuffer
+	}
+	if cap(*partial) < size {
+		grown := make([]byte, len(*partial), size)
+		copy(grown, *partial)
+		*partial = grown
+	}
+	start := len(*partial)
+	*partial = (*partial)[:size]
+	n, err := io.ReadFull(c.reader, (*partial)[start:])
+	*partial = (*partial)[:start+n]
+	return err
+}
 
 // appendResponsePadding amortizes getrandom calls without changing the VMess
 // padding stream: every emitted byte still comes directly from crypto/rand.
@@ -116,22 +149,42 @@ func (s *ServerSession) NewOwnerBodyCodec(request *protocol.RequestHeader, reade
 }
 
 func (c *OwnerBodyCodec) readRequestRecord() ([]byte, error) {
-	sizeBytes := make([]byte, c.requestSize.SizeBytes())
-	if _, err := io.ReadFull(c.reader, sizeBytes); err != nil {
-		return nil, err
-	}
-	wireSize, padding, done, err := c.DecodeRequestSize(sizeBytes)
-	if err != nil {
-		return nil, err
-	}
-	if done {
+	state := &c.requestRead
+	if state.Done {
 		return nil, io.EOF
 	}
-	wire := make([]byte, wireSize)
-	if _, err := io.ReadFull(c.reader, wire); err != nil {
+	if state.Size == 0 {
+		if err := c.fillRequestWire(&state.Prefix, c.RequestSizeBytes()); err != nil {
+			return nil, err
+		}
+		wireSize, padding, done, err := c.DecodeRequestSize(state.Prefix)
+		state.Prefix = state.Prefix[:0]
+		if err != nil {
+			return nil, err
+		}
+		if done {
+			state.Done = true
+			return nil, io.EOF
+		}
+		state.Size, state.Padding = wireSize, padding
+	}
+	if err := c.fillRequestWire(&state.Wire, state.Size); err != nil {
 		return nil, err
 	}
-	return c.OpenRequest(wire, padding)
+	plaintext, err := c.OpenRequest(state.Wire, state.Padding)
+	// The returned plaintext may outlive this read; never reuse its backing
+	// array for the next record (including the generic mux fallback).
+	state.Wire = nil
+	state.Size, state.Padding = 0, 0
+	return plaintext, err
+}
+
+// TakeRequestReadState moves sniff-time framing state exactly once. Callers
+// use it together with TakeEncryptedBuffered before adopting the socket.
+func (c *OwnerBodyCodec) TakeRequestReadState() OwnerRequestReadState {
+	state := c.requestRead
+	c.requestRead = OwnerRequestReadState{}
+	return state
 }
 
 // ReadMultiBuffer implements buf.Reader for routing sniffing and for the
@@ -165,7 +218,7 @@ func (c *OwnerBodyCodec) DecodeRequestSize(sizeBytes []byte) (wireSize int, padd
 	if int(size) == c.requestAuth.Overhead()+padding {
 		return int(size), padding, true, nil
 	}
-	if int(size) <= c.requestAuth.Overhead()+padding || int(size) > buf.Size {
+	if int(size) <= c.requestAuth.Overhead()+padding || int(size) > ownerMaxRequestWireSize {
 		return 0, 0, false, io.ErrUnexpectedEOF
 	}
 	return int(size), padding, false, nil
