@@ -47,6 +47,9 @@ type Conn interface {
 	ResumeRead() error
 	ArmWrite() error
 	DisarmWrite() error
+	// ShutdownWrite is event-loop-only. It atomically checks backend write
+	// completion and sends FIN; it never queues a future shutdown operation.
+	ShutdownWrite() error
 	Wake(gnet.AsyncCallback) error
 	Close() error
 }

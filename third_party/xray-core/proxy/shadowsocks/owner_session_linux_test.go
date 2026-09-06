@@ -94,13 +94,16 @@ func ownerTestEncryptedRecord(t *testing.T, plaintext []byte) (cipher.AEAD, []by
 }
 
 type ownerTestConn struct {
-	mu       sync.Mutex
-	input    []byte
-	output   bytes.Buffer
-	closed   int
-	tryLimit int
-	paused   bool
-	armed    bool
+	mu            sync.Mutex
+	input         []byte
+	output        bytes.Buffer
+	closed        int
+	tryLimit      int
+	paused        bool
+	armed         bool
+	shutdowns     int
+	shutdownCalls int
+	shutdownError error
 }
 
 func TestOwnerSSSessionRejectsEnrollmentAndCallbacksAfterClose(t *testing.T) {
@@ -132,6 +135,9 @@ func (c *ownerTestConn) Write(p []byte) (int, error) {
 func (c *ownerTestConn) TryWrite(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.shutdowns != 0 {
+		return 0, io.ErrClosedPipe
+	}
 	limit := len(p)
 	if c.tryLimit < 0 {
 		limit = 0
@@ -166,6 +172,22 @@ func (c *ownerTestConn) DisarmWrite() error {
 	c.mu.Lock()
 	c.armed = false
 	c.mu.Unlock()
+	return nil
+}
+
+func (c *ownerTestConn) ShutdownWrite() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.shutdownCalls++
+	if c.shutdownError != nil {
+		return c.shutdownError
+	}
+	if c.armed {
+		return io.ErrShortWrite
+	}
+	if c.shutdowns == 0 {
+		c.shutdowns++
+	}
 	return nil
 }
 

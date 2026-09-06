@@ -268,24 +268,26 @@ type ownerSSSession struct {
 	responseWire []byte
 	responseInit bool
 
-	pendingUpload    []byte
-	pendingDownload  []byte
-	pendingWire      []byte
-	pendingWirePlain int
-	uploadReserved   bool
-	downloadReserved bool
-	uploadCredit     owner.Reservation
-	downloadCredit   owner.Reservation
-	uploadWaiting    atomic.Bool
-	downloadWaiting  atomic.Bool
-	uploadTimer      *time.Timer
-	downloadTimer    *time.Timer
-	inboundReadDone  bool
-	outboundReadDone bool
-	uploadPaused     bool
-	downloadPaused   bool
-	failure          string
-	closed           bool
+	pendingUpload     []byte
+	pendingDownload   []byte
+	pendingWire       []byte
+	pendingWirePlain  int
+	uploadReserved    bool
+	downloadReserved  bool
+	uploadCredit      owner.Reservation
+	downloadCredit    owner.Reservation
+	uploadWaiting     atomic.Bool
+	downloadWaiting   atomic.Bool
+	uploadTimer       *time.Timer
+	downloadTimer     *time.Timer
+	inboundReadDone   bool
+	outboundReadDone  bool
+	uploadWriteDone   bool
+	downloadWriteDone bool
+	uploadPaused      bool
+	downloadPaused    bool
+	failure           string
+	closed            bool
 }
 
 func (s *ownerSSSession) fail(reason string) owner.Action {
@@ -362,7 +364,32 @@ func (s *ownerSSSession) finishRead(role owner.Role) owner.Action {
 			s.idle.SetTimeout(s.timeouts.UplinkOnly)
 		}
 	}
-	if s.inboundReadDone && s.outboundReadDone {
+	return s.finishWrites(owner.None)
+}
+
+// Only the protocol session can prove its final authenticated record and quota
+// work have drained. Kernel read EOF alone is not permission to send FIN.
+func (s *ownerSSSession) finishWrites(action owner.Action) owner.Action {
+	if action != owner.None || s.closed || (!s.inboundReadDone && !s.outboundReadDone) {
+		return action
+	}
+	uploadDrained := len(s.pendingUpload) == 0 && !s.uploadWaiting.Load() && !s.uploadReserved && !s.uploadPaused &&
+		s.wantLength && s.want == 0 && len(s.lengthWire) == 0 && len(s.recordWire) == 0
+	downloadDrained := len(s.pendingDownload) == 0 && len(s.pendingWire) == 0 && s.pendingWirePlain == 0 &&
+		!s.downloadWaiting.Load() && !s.downloadReserved && !s.downloadPaused
+	if s.inboundReadDone && uploadDrained && !s.uploadWriteDone && s.outbound != nil {
+		if err := s.outbound.ShutdownWrite(); err != nil {
+			return s.fail("shutdown-upload")
+		}
+		s.uploadWriteDone = true
+	}
+	if s.outboundReadDone && downloadDrained && !s.downloadWriteDone && s.inbound != nil {
+		if err := s.inbound.ShutdownWrite(); err != nil {
+			return s.fail("shutdown-download")
+		}
+		s.downloadWriteDone = true
+	}
+	if s.inboundReadDone && s.outboundReadDone && s.uploadWriteDone && s.downloadWriteDone && uploadDrained && downloadDrained {
 		return owner.Close
 	}
 	return owner.None
@@ -383,13 +410,17 @@ func (s *ownerSSSession) OnOpen(role owner.Role, conn owner.Conn) {
 				return
 			}
 		}
-		if !s.flushDownload() || s.processInbound(conn) == owner.Close {
+		if !s.flushDownload() || s.processInbound(conn) == owner.Close || s.finishWrites(owner.None) == owner.Close {
 			_ = conn.Close()
 		}
 		return
 	}
 	s.outbound = conn
 	if len(s.pendingUpload) > 0 && !s.flushUpload() {
+		_ = conn.Close()
+		return
+	}
+	if s.finishWrites(owner.None) == owner.Close {
 		_ = conn.Close()
 	}
 }
@@ -831,9 +862,9 @@ func (s *ownerSSSession) OnTraffic(role owner.Role, conn owner.Conn) owner.Actio
 		return s.fail("flush-traffic")
 	}
 	if role == owner.Inbound {
-		return s.processInbound(conn)
+		return s.finishWrites(s.processInbound(conn))
 	}
-	return s.processOutbound(conn)
+	return s.finishWrites(s.processOutbound(conn))
 }
 
 func (s *ownerSSSession) OnWritable(role owner.Role, _ owner.Conn) owner.Action {
@@ -844,12 +875,12 @@ func (s *ownerSSSession) OnWritable(role owner.Role, _ owner.Conn) owner.Action 
 		if !s.flushUpload() {
 			return s.fail("flush-upload-writable")
 		}
-		return owner.None
+		return s.finishWrites(owner.None)
 	}
 	if !s.flushDownload() {
 		return s.fail("flush-download-writable")
 	}
-	return owner.None
+	return s.finishWrites(owner.None)
 }
 
 func (s *ownerSSSession) OnReadClosed(role owner.Role, _ owner.Conn) owner.Action {

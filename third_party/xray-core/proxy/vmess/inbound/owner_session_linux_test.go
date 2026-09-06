@@ -37,6 +37,9 @@ type vmessOwnerTestConn struct {
 	skipped        int
 	skipResumeWake bool
 	resumeWakeNoop bool
+	shutdowns      int
+	shutdownCalls  int
+	shutdownError  error
 }
 
 func (c *vmessOwnerTestConn) Write(p []byte) (int, error) {
@@ -48,6 +51,9 @@ func (c *vmessOwnerTestConn) Write(p []byte) (int, error) {
 func (c *vmessOwnerTestConn) TryWrite(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.shutdowns != 0 {
+		return 0, io.ErrClosedPipe
+	}
 	limit := len(p)
 	if c.tryLimit < 0 {
 		limit = 0
@@ -83,6 +89,22 @@ func (c *vmessOwnerTestConn) DisarmWrite() error {
 	c.mu.Lock()
 	c.armed = false
 	c.mu.Unlock()
+	return nil
+}
+
+func (c *vmessOwnerTestConn) ShutdownWrite() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.shutdownCalls++
+	if c.shutdownError != nil {
+		return c.shutdownError
+	}
+	if c.armed {
+		return io.ErrShortWrite
+	}
+	if c.shutdowns == 0 {
+		c.shutdowns++
+	}
 	return nil
 }
 
@@ -517,6 +539,9 @@ func TestOwnerVMessSessionFinishesPartialTerminationBeforeClosingReadSide(t *tes
 	if session.responseEnded || len(session.pendingWire) == 0 || !session.pendingWireEnd {
 		t.Fatalf("termination state = ended %v, pending %d, end %v", session.responseEnded, len(session.pendingWire), session.pendingWireEnd)
 	}
+	if inbound.shutdowns != 0 || session.downloadWriteDone {
+		t.Fatal("FIN preceded the last byte of the authenticated termination record")
+	}
 	if !outbound.paused || !inbound.armed {
 		t.Fatalf("backpressure state = paused %v, armed %v; want true,true", outbound.paused, inbound.armed)
 	}
@@ -527,6 +552,9 @@ func TestOwnerVMessSessionFinishesPartialTerminationBeforeClosingReadSide(t *tes
 	}
 	if !session.responseEnded || !session.outboundReadDone {
 		t.Fatalf("termination completion = ended %v, readDone %v; want true,true", session.responseEnded, session.outboundReadDone)
+	}
+	if inbound.shutdowns != 1 || !session.downloadWriteDone {
+		t.Fatal("drained termination did not send FIN")
 	}
 
 	response := bytes.NewReader(inbound.bytes())

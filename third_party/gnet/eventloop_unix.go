@@ -406,8 +406,34 @@ loop:
 	return nil
 }
 
+func (el *eventloop) owns(c *conn) bool {
+	return c != nil && c.loop == el && c.opened && c.fd == c.pollAttachment.FD && el.connections.getConn(c.fd) == c
+}
+
+func (el *eventloop) shutdownWrite(c *conn) error {
+	// Check object identity before idempotence: a late request must not operate
+	// on a new connection that has reused the same numeric descriptor.
+	if !el.owns(c) {
+		return net.ErrClosed
+	}
+	if c.isDatagram || (c.proto != "tcp" && c.proto != "tcp4" && c.proto != "tcp6") {
+		return errorx.ErrUnsupportedOp
+	}
+	if c.writeShutdown {
+		return nil
+	}
+	if !c.outboundBuffer.IsEmpty() || c.ownerWriteArmed || c.ownerWriteOnly {
+		return errorx.ErrWritePending
+	}
+	if err := unix.Shutdown(c.fd, unix.SHUT_WR); err != nil {
+		return os.NewSyscallError("shutdown", err)
+	}
+	c.writeShutdown = true
+	return nil
+}
+
 func (el *eventloop) close(c *conn, err error) error {
-	if !c.opened || el.connections.getConn(c.fd) == nil {
+	if !el.owns(c) {
 		return nil // ignore stale connections
 	}
 
@@ -455,7 +481,7 @@ func (el *eventloop) close(c *conn, err error) error {
 }
 
 func (el *eventloop) wake(c *conn) error {
-	if !c.opened || el.connections.getConn(c.fd) == nil {
+	if !el.owns(c) {
 		return nil // ignore stale connections
 	}
 

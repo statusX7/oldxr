@@ -602,7 +602,6 @@ func (loop *advancedUringOwnerLoop) drainTasks() {
 				loop.invokeTraffic(session, task.conn.side)
 				if !session.closing {
 					loop.settleRead(session, task.conn.side)
-					loop.maybeShutdownWrites(session)
 				}
 				if task.callback != nil {
 					_ = task.callback(nil, nil)
@@ -1034,9 +1033,6 @@ func (loop *advancedUringOwnerLoop) handleSend(session *advancedUringOwnerSessio
 		endpoint.sendErr = nil
 	}
 	loop.invokeWritable(session, side)
-	if !session.closing {
-		loop.maybeShutdownWrites(session)
-	}
 }
 
 func (loop *advancedUringOwnerLoop) invokeTraffic(session *advancedUringOwnerSession, side int) {
@@ -1083,28 +1079,11 @@ func (loop *advancedUringOwnerLoop) settleRead(session *advancedUringOwnerSessio
 			return
 		}
 	}
-	loop.maybeShutdownWrites(session)
 }
 
 func (loop *advancedUringOwnerLoop) trimReadScratch(endpoint *advancedUringOwnerEndpoint) {
 	if cap(endpoint.readScratch) > advancedUringOwnerRetainReadBytes {
 		endpoint.readScratch = nil
-	}
-}
-
-func (loop *advancedUringOwnerLoop) maybeShutdownWrites(session *advancedUringOwnerSession) {
-	if session.closing || session.closed {
-		return
-	}
-	for readSide := range session.endpoint {
-		reader := &session.endpoint[readSide]
-		writeSide := 1 - readSide
-		writer := &session.endpoint[writeSide]
-		if !reader.readNotified || writer.writeShutdown || writer.sendPending || writer.sendCompletion {
-			continue
-		}
-		writer.writeShutdown = true
-		_ = unix.Shutdown(session.fds[writeSide], unix.SHUT_WR)
 	}
 }
 
@@ -1229,6 +1208,9 @@ func (conn *advancedUringOwnerConn) TryWrite(payload []byte) (int, error) {
 		return 0, net.ErrClosed
 	}
 	endpoint := conn.state()
+	if endpoint.writeShutdown {
+		return 0, io.ErrClosedPipe
+	}
 	if endpoint.sendCompletion {
 		written, completionErr := endpoint.sendN, endpoint.sendErr
 		endpoint.sendCompletion = false
@@ -1382,6 +1364,31 @@ func (conn *advancedUringOwnerConn) DisarmWrite() error {
 		return net.ErrClosed
 	}
 	conn.state().writeArmed = false
+	return nil
+}
+
+func (conn *advancedUringOwnerConn) ShutdownWrite() error {
+	if conn == nil || conn.loop == nil || conn.session == nil || conn.side < 0 || conn.side >= 2 {
+		return net.ErrClosed
+	}
+	session := conn.session
+	if session.closing || session.closed || session.id >= uint64(len(conn.loop.sessions)) ||
+		conn.loop.sessions[session.id] != session || session.endpoint[conn.side].conn != conn || session.fds[conn.side] < 0 {
+		return net.ErrClosed
+	}
+	endpoint := conn.state()
+	if endpoint.writeShutdown {
+		return nil
+	}
+	if endpoint.sendPending || endpoint.sendCompletion || endpoint.writeArmed || len(endpoint.sendBuffer) != 0 {
+		return errors.New("owner: half-close before backend write completion")
+	}
+	// Protocol framing, quota and pending plaintext are owned by the session.
+	// A receive EOF alone never authorizes FIN on the opposite socket.
+	if err := unix.Shutdown(session.fds[conn.side], unix.SHUT_WR); err != nil {
+		return os.NewSyscallError("shutdown", err)
+	}
+	endpoint.writeShutdown = true
 	return nil
 }
 

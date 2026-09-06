@@ -65,14 +65,15 @@ func TestAdvancedUringOwnerProtocolPendingWakeBypassesResumeNoop(t *testing.T) {
 }
 
 type advancedUringOwnerRelaySession struct {
-	conn      [2]Conn
-	pending   [2][]byte
-	readEOF   [2]bool
-	opened    chan struct{}
-	closed    chan struct{}
-	openOnce  sync.Once
-	closeOnce sync.Once
-	closeErr  error
+	conn       [2]Conn
+	pending    [2][]byte
+	readEOF    [2]bool
+	opened     chan struct{}
+	closed     chan struct{}
+	openOnce   sync.Once
+	closeOnce  sync.Once
+	closeErr   error
+	closeCalls atomic.Int32
 }
 
 type advancedUringOwnerHoldingSession struct {
@@ -221,18 +222,34 @@ func (session *advancedUringOwnerRelaySession) OnTraffic(role Role, conn Conn) A
 }
 
 func (session *advancedUringOwnerRelaySession) OnWritable(role Role, _ Conn) Action {
-	return session.flush(int(role) - 1)
+	if action := session.flush(int(role) - 1); action == Close {
+		return action
+	}
+	return session.finishWrites()
 }
 
 func (session *advancedUringOwnerRelaySession) OnReadClosed(role Role, _ Conn) Action {
 	session.readEOF[int(role)-1] = true
-	if session.readEOF[0] && session.readEOF[1] {
+	return session.finishWrites()
+}
+
+func (session *advancedUringOwnerRelaySession) finishWrites() Action {
+	for source := range session.readEOF {
+		destination := 1 - source
+		if session.readEOF[source] && len(session.pending[destination]) == 0 {
+			if err := session.conn[destination].ShutdownWrite(); err != nil {
+				return Close
+			}
+		}
+	}
+	if session.readEOF[0] && session.readEOF[1] && len(session.pending[0]) == 0 && len(session.pending[1]) == 0 {
 		return Close
 	}
 	return None
 }
 
 func (session *advancedUringOwnerRelaySession) OnClose(_ Role, _ Conn, err error) {
+	session.closeCalls.Add(1)
 	session.closeOnce.Do(func() {
 		session.closeErr = err
 		close(session.closed)
@@ -345,10 +362,12 @@ func TestAdvancedUringOwnerRelayHalfClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer inbound.Close()
 	outbound, err := net.DialTCP("tcp", nil, targetListener.Addr().(*net.TCPAddr))
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer outbound.Close()
 	target, err := targetListener.AcceptTCP()
 	if err != nil {
 		t.Fatal(err)
@@ -364,11 +383,27 @@ func TestAdvancedUringOwnerRelayHalfClose(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("owner session did not open")
 	}
+	var ownedFD [2]int
+	var ownedStat [2]unix.Stat_t
+	for side, connection := range session.conn {
+		owned, ok := connection.(*advancedUringOwnerConn)
+		if !ok {
+			t.Fatalf("actual backend=%T, not advanced", connection)
+		}
+		ownedFD[side] = owned.session.fds[side]
+		if err := unix.Fstat(ownedFD[side], &ownedStat[side]); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	request := bytes.Repeat([]byte("advanced-owner-request-"), 1024)
 	response := bytes.Repeat([]byte("advanced-owner-response-"), 1024)
-	_ = clientRaw.SetDeadline(time.Now().Add(5 * time.Second))
-	_ = target.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := clientRaw.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := clientRaw.Write(request); err != nil {
 		t.Fatal(err)
 	}
@@ -399,6 +434,43 @@ func TestAdvancedUringOwnerRelayHalfClose(t *testing.T) {
 	case <-session.closed:
 	case <-time.After(3 * time.Second):
 		t.Fatal("owner session did not close")
+	}
+	if session.closeErr != nil || session.closeCalls.Load() != 1 {
+		t.Fatalf("close calls/error=%d/%v", session.closeCalls.Load(), session.closeErr)
+	}
+	// Observe natural per-session descriptor release before reactor shutdown
+	// can hide retained descriptors. Inode comparison handles unrelated fd reuse.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		released := true
+		for side, fd := range ownedFD {
+			var current unix.Stat_t
+			err := unix.Fstat(fd, &current)
+			if err == nil && current.Dev == ownedStat[side].Dev && current.Ino == ownedStat[side].Ino {
+				released = false
+			}
+			if err != nil && !errors.Is(err, unix.EBADF) {
+				t.Fatal(err)
+			}
+		}
+		if released {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("completed session retained TCP descriptors")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	reactor.close()
+	if session.closeCalls.Load() != 1 {
+		t.Fatal("reactor shutdown repeated completed session close")
+	}
+	for _, loop := range reactor.loops {
+		for _, remaining := range loop.sessions {
+			if remaining != nil {
+				t.Fatal("shutdown retained a session registry slot")
+			}
+		}
 	}
 }
 

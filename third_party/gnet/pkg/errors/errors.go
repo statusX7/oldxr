@@ -38,6 +38,8 @@ var (
 	ErrUnsupportedUDSProtocol = errors.New("gnet: only unix is supported")
 	// ErrUnsupportedOp occurs when calling some methods that are either not supported or have not been implemented yet.
 	ErrUnsupportedOp = errors.New("gnet: unsupported operation")
+	// ErrWritePending rejects a half-close before all owner and backend writes drain.
+	ErrWritePending = errors.New("gnet: write is still pending")
 	// ErrNegativeSize occurs when trying to pass a negative size to a buffer.
 	ErrNegativeSize = errors.New("gnet: negative size is not allowed")
 	// ErrNoIPv4AddressOnInterface occurs when an IPv4 multicast address is set on an interface but IPv4 is not configured.

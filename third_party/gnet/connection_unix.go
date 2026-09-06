@@ -59,6 +59,7 @@ type conn struct {
 	readPaused      bool                   // whether an owner protocol has suspended readable events
 	ownerWriteArmed bool                   // whether an owner protocol is waiting for writable events
 	ownerWriteOnly  bool                   // whether the poller currently watches writes only
+	writeShutdown   bool                   // whether the drained write half has sent FIN
 }
 
 func newStreamConn(proto string, fd int, el *eventloop, sa unix.Sockaddr, localAddr, remoteAddr net.Addr) (c *conn) {
@@ -102,6 +103,7 @@ func (c *conn) release() {
 	c.readPaused = false
 	c.ownerWriteArmed = false
 	c.ownerWriteOnly = false
+	c.writeShutdown = false
 	c.ctx = nil
 	c.safeCtx.Store(nil)
 	c.buffer = nil
@@ -161,6 +163,12 @@ func (c *conn) enableWritePoll() error {
 // gnet's elastic output buffer. It is intentionally exposed only through the
 // concrete connection so owner protocols can retain bounded queue ownership.
 func (c *conn) TryWrite(p []byte) (int, error) {
+	if !c.opened {
+		return 0, net.ErrClosed
+	}
+	if c.writeShutdown {
+		return 0, io.ErrClosedPipe
+	}
 	for len(p) > 0 {
 		n, err := unix.Write(c.fd, p)
 		if err == unix.EINTR {
@@ -175,6 +183,15 @@ func (c *conn) TryWrite(p []byte) (int, error) {
 		return n, nil
 	}
 	return 0, nil
+}
+
+// ShutdownWrite sends FIN only after the caller and backend have drained their
+// writes. Like TryWrite, it is event-loop-only and exposed on the concrete conn.
+func (c *conn) ShutdownWrite() error {
+	if c == nil || c.loop == nil {
+		return net.ErrClosed
+	}
+	return c.loop.shutdownWrite(c)
 }
 
 // SuspendRead removes readable interest while preserving any required write

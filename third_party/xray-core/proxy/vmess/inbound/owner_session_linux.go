@@ -95,6 +95,8 @@ type ownerVMessSession struct {
 	outboundEOF       bool
 	outboundReadDone  bool
 	responseEnded     bool
+	uploadWriteDone   bool
+	downloadWriteDone bool
 	uploadPaused      bool
 	downloadPaused    bool
 	closed            bool
@@ -147,7 +149,33 @@ func (s *ownerVMessSession) finishRead(role owner.Role) owner.Action {
 		s.outboundReadDone = true
 		s.idle.SetTimeout(s.timeouts.UplinkOnly)
 	}
-	if s.inboundReadDone && s.outboundReadDone {
+	return s.finishWrites(owner.None)
+}
+
+// finishWrites is called only on the owner loop after protocol/quota progress.
+// A backend EOF cannot see encrypted termination or deferred plaintext, so the
+// session is the sole authority for graceful FIN and final pair closure.
+func (s *ownerVMessSession) finishWrites(action owner.Action) owner.Action {
+	if action != owner.None || s.closed || (!s.inboundReadDone && !s.outboundReadDone) {
+		return action
+	}
+	uploadDrained := len(s.pendingUpload) == 0 && !s.uploadWaiting.Load() && !s.uploadReserved && !s.uploadPaused &&
+		len(s.sizePrefix) == 0 && s.wantWire == 0 && len(s.recordWire) == 0 && len(s.cachedWire) == 0 && !s.requestEndPending
+	downloadDrained := len(s.pendingDownload) == 0 && len(s.pendingWire) == 0 && s.pendingWirePlain == 0 &&
+		!s.pendingWireEnd && !s.downloadWaiting.Load() && !s.downloadReserved && !s.downloadPaused
+	if s.inboundReadDone && uploadDrained && !s.uploadWriteDone && s.outbound != nil {
+		if err := s.outbound.ShutdownWrite(); err != nil {
+			return owner.Close
+		}
+		s.uploadWriteDone = true
+	}
+	if s.outboundReadDone && s.outboundEOF && s.responseEnded && downloadDrained && !s.downloadWriteDone && s.inbound != nil {
+		if err := s.inbound.ShutdownWrite(); err != nil {
+			return owner.Close
+		}
+		s.downloadWriteDone = true
+	}
+	if s.inboundReadDone && s.outboundReadDone && s.uploadWriteDone && s.downloadWriteDone && uploadDrained && downloadDrained {
 		return owner.Close
 	}
 	return owner.None
@@ -640,6 +668,10 @@ func (s *ownerVMessSession) OnOpen(role owner.Role, conn owner.Conn) {
 		s.outbound = conn
 		if len(s.pendingUpload) > 0 && !s.flushUpload() {
 			_ = conn.Close()
+			return
+		}
+		if s.finishWrites(owner.None) == owner.Close {
+			_ = conn.Close()
 		}
 		return
 	}
@@ -657,7 +689,7 @@ func (s *ownerVMessSession) OnOpen(role owner.Role, conn owner.Conn) {
 			return
 		}
 	}
-	if !s.flushDownload() || s.processInbound(conn) == owner.Close || s.finishResponse() == owner.Close {
+	if !s.flushDownload() || s.processInbound(conn) == owner.Close || s.finishResponse() == owner.Close || s.finishWrites(owner.None) == owner.Close {
 		_ = conn.Close()
 	}
 }
@@ -676,9 +708,9 @@ func (s *ownerVMessSession) OnTraffic(role owner.Role, conn owner.Conn) owner.Ac
 		}
 	}
 	if role == owner.Inbound {
-		return s.processInbound(conn)
+		return s.finishWrites(s.processInbound(conn))
 	}
-	return s.processOutbound(conn)
+	return s.finishWrites(s.processOutbound(conn))
 }
 
 func (s *ownerVMessSession) OnWritable(role owner.Role, _ owner.Conn) owner.Action {
@@ -689,15 +721,15 @@ func (s *ownerVMessSession) OnWritable(role owner.Role, _ owner.Conn) owner.Acti
 		if !s.flushUpload() {
 			return owner.Close
 		}
-		return owner.None
+		return s.finishWrites(owner.None)
 	}
 	if !s.flushDownload() {
 		return owner.Close
 	}
 	if s.outboundEOF {
-		return s.finishResponse()
+		return s.finishWrites(s.finishResponse())
 	}
-	return owner.None
+	return s.finishWrites(owner.None)
 }
 
 func (s *ownerVMessSession) OnReadClosed(role owner.Role, conn owner.Conn) owner.Action {
@@ -717,7 +749,7 @@ func (s *ownerVMessSession) OnReadClosed(role owner.Role, conn owner.Conn) owner
 	if action := s.processOutbound(conn); action == owner.Close {
 		return action
 	}
-	return s.finishResponse()
+	return s.finishWrites(s.finishResponse())
 }
 
 func (s *ownerVMessSession) OnClose(role owner.Role, _ owner.Conn, _ error) {
