@@ -316,9 +316,15 @@ func (c *APIClient) ReportUserTraffic(userTraffic *[]api.UserTraffic) error {
 		SetBody(data).
 		ForceContentType("application/json").
 		Post(path)
-	_, err = c.parseResponse(res, path, err)
+	response, err := c.parseResponse(res, path, err)
 	if err != nil {
 		return err
+	}
+	// A successful HTTP request is not necessarily an accepted traffic report.
+	// Only the legacy panel's explicit acknowledgement may consume the counters.
+	result, err := response.Get("ret").Int64()
+	if err != nil || result != 1 {
+		return errors.New("V2Board 未确认流量上报")
 	}
 	return nil
 }
