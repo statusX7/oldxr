@@ -3,6 +3,7 @@
 package owner
 
 import (
+	"bytes"
 	"net"
 	"strings"
 	"testing"
@@ -215,6 +216,17 @@ func (s *advancedEOFOrderSession) OnReadClosed(role Role, c Conn) Action {
 func (*advancedEOFOrderSession) OnClose(Role, Conn, error) {}
 
 func TestAdvancedUringEOFAfterResidualRead(t *testing.T) {
+	testAdvancedUringEOFReadTCP(t, 1)
+}
+
+func TestAdvancedUringEOFContinuesAfterBudget(t *testing.T) {
+	// 350 single-byte callbacks require multiple real eventfd continuation
+	// cycles, unlike the smaller BEFORE fixture or the manually driven model.
+	testAdvancedUringEOFReadTCP(t, 10)
+}
+
+func testAdvancedUringEOFReadTCP(t *testing.T, copies int) {
+	t.Helper()
 	reactor, err := newAdvancedUringOwnerReactorSized(1, advancedUringOwnerTestEntries)
 	if advancedUringOwnerUnavailable(err) {
 		t.Skipf("advanced io_uring unavailable: %v", err)
@@ -251,7 +263,7 @@ func TestAdvancedUringEOFAfterResidualRead(t *testing.T) {
 	if err := reactor.adoptPair(in, out, s); err != nil {
 		t.Fatal(err)
 	}
-	payload := []byte("all-buffered-input-must-precede-EOF")
+	payload := bytes.Repeat([]byte("all-buffered-input-must-precede-EOF"), copies)
 	if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
