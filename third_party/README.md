@@ -8,7 +8,7 @@
 | `gnet` | `github.com/panjf2000/gnet/v2` | `a07009fb328efd011c6558cfd384d96b23f5d572` | Apache-2.0 |
 | `giouring` | `github.com/pawelgaczynski/giouring` | `ea4211d9fc24fc31ca944514b596939843688331` | MIT |
 
-依赖不包含其 `.git` 元数据。`gnet` 的精确 tree 为 `b7bce2c4937a1d21765de72d6da82b3c7703096c`，`giouring` 的精确 tree 为 `20949d8b07ee849de7b50fc9dbde8fcf2a57a349`。
+依赖不包含其 `.git` 元数据。`gnet` 导入时的基础 tree 为 `b7bce2c4937a1d21765de72d6da82b3c7703096c`，本版维护 tree 为 `26e389acaa36e04984ea2383ee19c7b916061c71`；`giouring` tree 为 `20949d8b07ee849de7b50fc9dbde8fcf2a57a349`。本版 `xray-core` tree 为 `e9935644161dd967594dca691bd3ac1811fbaea4`；维护变更由本仓库提交记录追踪。
 
 `xray-core` 保留基础实现及本仓库可追踪的稳定性修正，不等同于其他历史实验 core 的完整快照。其工具链与 API 兼容适配来源为 `b621b50ee4b6f7ce9221e557cb4baf426f378d60`（WireGuard）、`70d9622f36caed379b5787145f16b89298f3da6f`（QUIC）、`2009e20e9fd6a1cc2579d48460d8af7461988a82`（UoT 与 SS2022）的11个源文件。root/core module 清单取自本仓库 `d87f5704e86efe4c150bf6ca2dfcf375ec2183af`；本地维护依赖均使用相对 `replace`。
 
