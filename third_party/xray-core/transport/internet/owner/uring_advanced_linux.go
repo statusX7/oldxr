@@ -24,6 +24,7 @@ const (
 	advancedUringOwnerLoops            = 2
 	advancedUringOwnerEntries          = 4096
 	advancedUringOwnerCQBatch          = 64
+	advancedUringOwnerReadDrainBudget  = 64
 	advancedUringOwnerSetupQueue       = 2048
 	advancedUringOwnerTaskQueue        = 8192
 	advancedUringOwnerMaxSessions      = 2048
@@ -49,6 +50,7 @@ const (
 const (
 	advancedUringOwnerTaskWake uint8 = iota
 	advancedUringOwnerTaskClose
+	advancedUringOwnerTaskDrainRead
 )
 
 var (
@@ -77,18 +79,19 @@ type advancedUringOwnerReadChunk struct {
 type advancedUringOwnerEndpoint struct {
 	conn *advancedUringOwnerConn
 
-	readQueue      []advancedUringOwnerReadChunk
-	readHead       int
-	readBuffered   int
-	readRetired    []uint16
-	readScratch    []byte
-	readArmed      bool
-	cancelPending  bool
-	readPaused     bool
-	readStarved    bool
-	readEOF        bool
-	readNotified   bool
-	resumeWakeNoop atomic.Bool
+	readQueue       []advancedUringOwnerReadChunk
+	readHead        int
+	readBuffered    int
+	readRetired     []uint16
+	readScratch     []byte
+	readArmed       bool
+	cancelPending   bool
+	readPaused      bool
+	readStarved     bool
+	readEOF         bool
+	readNotified    bool
+	readDrainQueued bool
+	resumeWakeNoop  atomic.Bool
 
 	sendBuffer     []byte
 	sendPending    bool
@@ -583,7 +586,9 @@ func (loop *advancedUringOwnerLoop) drainSetup() {
 }
 
 func (loop *advancedUringOwnerLoop) drainTasks() {
-	for {
+	// A drain continuation queued by a callback belongs to the next eventfd
+	// cycle. Consuming newly appended tasks here would defeat its work budget.
+	for remaining := len(loop.tasks); remaining > 0; remaining-- {
 		select {
 		case task := <-loop.tasks:
 			advancedUringOwnerWakes.Add(1)
@@ -608,6 +613,9 @@ func (loop *advancedUringOwnerLoop) drainTasks() {
 				}
 			case advancedUringOwnerTaskClose:
 				loop.beginClose(session, roleForSide(task.conn.side), nil)
+			case advancedUringOwnerTaskDrainRead:
+				session.endpoint[task.conn.side].readDrainQueued = false
+				loop.settleRead(session, task.conn.side)
 			}
 		default:
 			return
@@ -1063,13 +1071,34 @@ func (loop *advancedUringOwnerLoop) settleRead(session *advancedUringOwnerSessio
 		return
 	}
 	endpoint := &session.endpoint[side]
-	if !endpoint.readPaused && endpoint.readBuffered > 0 {
+	for budget := advancedUringOwnerReadDrainBudget; budget > 0 && !endpoint.readPaused && endpoint.readBuffered > 0; budget-- {
+		before := endpoint.readBuffered
 		loop.invokeTraffic(session, side)
-		if session.closing {
+		if session.closing || session.closed {
+			return
+		}
+		if !endpoint.readPaused && endpoint.readBuffered >= before {
+			loop.beginClose(session, roleForSide(side), errors.New("owner: read callback made no progress without pausing"))
 			return
 		}
 	}
-	if endpoint.readEOF && !endpoint.readPaused && !endpoint.readNotified {
+	if !endpoint.readPaused && endpoint.readBuffered > 0 {
+		if !endpoint.readDrainQueued {
+			endpoint.readDrainQueued = true
+			task := advancedUringOwnerTask{kind: advancedUringOwnerTaskDrainRead, conn: endpoint.conn}
+			select {
+			case loop.tasks <- task:
+				if err := loop.wake(); err != nil {
+					loop.beginClose(session, roleForSide(side), err)
+				}
+			default:
+				endpoint.readDrainQueued = false
+				loop.beginClose(session, roleForSide(side), errors.New("owner: read continuation queue is full"))
+			}
+		}
+		return
+	}
+	if endpoint.readEOF && endpoint.readBuffered == 0 && !endpoint.readPaused && !endpoint.readNotified {
 		endpoint.readNotified = true
 		action := session.handler.OnReadClosed(roleForSide(side), endpoint.conn)
 		loop.trimReadScratch(endpoint)
