@@ -14,23 +14,24 @@ import (
 type IdleTimer struct {
 	activity atomic.Bool
 
-	mu      sync.Mutex
-	timer   *time.Timer
-	timeout time.Duration
-	expire  func()
-	stopped bool
+	mu         sync.Mutex
+	timer      *time.Timer
+	timeout    time.Duration
+	expire     func()
+	stopped    bool
+	generation uint64
 }
 
 // Start arms the timer. It must be called once after both owned endpoints are
 // available.
 func (t *IdleTimer) Start(timeout time.Duration, expire func()) {
-	t.activity.Store(true)
-
 	t.mu.Lock()
 	if t.timer != nil || t.stopped {
 		t.mu.Unlock()
 		return
 	}
+	t.activity.Store(false)
+	t.generation++
 	t.timeout = timeout
 	t.expire = expire
 	if timeout <= 0 {
@@ -41,7 +42,8 @@ func (t *IdleTimer) Start(timeout time.Duration, expire func()) {
 		}
 		return
 	}
-	t.timer = time.AfterFunc(timeout, t.check)
+	generation := t.generation
+	t.timer = time.AfterFunc(timeout, func() { t.check(generation) })
 	t.mu.Unlock()
 }
 
@@ -53,19 +55,19 @@ func (t *IdleTimer) Update() {
 // SetTimeout switches to the one-direction timeout after one side finishes.
 // A zero timeout preserves Xray's immediate-cancel semantics.
 func (t *IdleTimer) SetTimeout(timeout time.Duration) {
-	t.activity.Store(true)
-
 	t.mu.Lock()
 	if t.stopped {
 		t.mu.Unlock()
 		return
 	}
+	t.activity.Store(false)
+	t.generation++
 	t.timeout = timeout
+	if t.timer != nil {
+		t.timer.Stop()
+	}
 	if timeout <= 0 {
 		t.stopped = true
-		if t.timer != nil {
-			t.timer.Stop()
-		}
 		expire := t.expire
 		t.mu.Unlock()
 		if expire != nil {
@@ -73,12 +75,11 @@ func (t *IdleTimer) SetTimeout(timeout time.Duration) {
 		}
 		return
 	}
-	if t.timer == nil {
-		t.timer = time.AfterFunc(timeout, t.check)
-	} else {
-		t.timer.Stop()
-		t.timer.Reset(timeout)
-	}
+	// Stop cannot revoke an already queued callback. A new closure identifies
+	// this policy generation so an old callback cannot consume its activity or
+	// expire the new policy early. Reset would retain the old closure.
+	generation := t.generation
+	t.timer = time.AfterFunc(timeout, func() { t.check(generation) })
 	t.mu.Unlock()
 }
 
@@ -87,6 +88,7 @@ func (t *IdleTimer) Stop() {
 	t.mu.Lock()
 	if !t.stopped {
 		t.stopped = true
+		t.generation++
 		if t.timer != nil {
 			t.timer.Stop()
 		}
@@ -94,9 +96,9 @@ func (t *IdleTimer) Stop() {
 	t.mu.Unlock()
 }
 
-func (t *IdleTimer) check() {
+func (t *IdleTimer) check(generation uint64) {
 	t.mu.Lock()
-	if t.stopped {
+	if t.stopped || generation != t.generation {
 		t.mu.Unlock()
 		return
 	}
