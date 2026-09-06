@@ -26,6 +26,8 @@ import (
 const (
 	ownerSSLengthWire = 2 + 16
 	ownerSSMaxPayload = buf.Size - ownerSSLengthWire - 16
+	// Receive all SIP004 record sizes; keep the existing response granularity.
+	ownerSSMaxRequestPayload = 0x3fff
 )
 
 var (
@@ -119,7 +121,7 @@ func (r *ownerTCPReader) readRecord() ([]byte, error) {
 		if payloadLength == 0 {
 			return nil, io.EOF
 		}
-		if payloadLength > ownerSSMaxPayload {
+		if payloadLength > ownerSSMaxRequestPayload {
 			return nil, io.ErrUnexpectedEOF
 		}
 		r.wantPayload = payloadLength + r.auth.Overhead()
@@ -176,7 +178,7 @@ func readOwnerTCPSession(validator *Validator, reader io.Reader) (*protocol.Requ
 		return nil, nil, ErrNotFound
 	}
 	payloadLength := int(binary.BigEndian.Uint16(length))
-	if payloadLength <= 0 || payloadLength > ownerSSMaxPayload {
+	if payloadLength <= 0 || payloadLength > ownerSSMaxRequestPayload {
 		return nil, nil, io.ErrUnexpectedEOF
 	}
 	payloadWire := make([]byte, payloadLength+aead.Overhead())
@@ -693,6 +695,39 @@ func (s *ownerSSSession) writeDownload(plaintext []byte) bool {
 	return s.writeReservedDownload(plaintext)
 }
 
+// readRequestWire keeps partial encrypted input across bounded owner windows.
+// Complete records retain the zero-copy callback-scoped path. Only incomplete
+// input is copied, and its maximum size is bounded by the authenticated length.
+func (s *ownerSSSession) readRequestWire(conn owner.Conn, partial *[]byte, size int) ([]byte, bool, error) {
+	if size <= 0 || size > ownerSSMaxRequestPayload+16 || len(*partial) > size {
+		return nil, false, io.ErrShortBuffer
+	}
+	need := size - len(*partial)
+	if need == 0 {
+		return *partial, true, nil
+	}
+	available := conn.InboundBuffered()
+	if available == 0 {
+		return nil, false, nil
+	}
+	if need > available {
+		need = available
+	}
+	wire, err := conn.Next(need)
+	if err != nil {
+		return nil, false, err
+	}
+	addOwnerCounters(s.inboundReadCounters, len(wire))
+	if len(*partial) == 0 && len(wire) == size {
+		return wire, true, nil
+	}
+	*partial = append(*partial, wire...)
+	if len(*partial) < size {
+		return nil, false, nil
+	}
+	return *partial, true, nil
+}
+
 func (s *ownerSSSession) processInbound(conn owner.Conn) owner.Action {
 	if s.inboundReadDone {
 		_, _ = conn.Discard(-1)
@@ -706,22 +741,12 @@ func (s *ownerSSSession) processInbound(conn owner.Conn) owner.Action {
 	}
 	for {
 		if s.wantLength {
-			need := ownerSSLengthWire - len(s.lengthWire)
-			var wire []byte
-			if need > 0 {
-				if conn.InboundBuffered() < need {
-					return owner.None
-				}
-				var err error
-				wire, err = conn.Next(need)
-				if err != nil {
-					return s.fail("read-length")
-				}
-				addOwnerCounters(s.inboundReadCounters, len(wire))
+			wire, complete, err := s.readRequestWire(conn, &s.lengthWire, ownerSSLengthWire)
+			if err != nil {
+				return s.fail("read-length")
 			}
-			if len(s.lengthWire) > 0 {
-				s.lengthWire = append(s.lengthWire, wire...)
-				wire = s.lengthWire
+			if !complete {
+				return owner.None
 			}
 			length, err := s.decrypt.Open(wire[:0], s.nonce[:], wire, nil)
 			s.lengthWire = s.lengthWire[:0]
@@ -730,28 +755,18 @@ func (s *ownerSSSession) processInbound(conn owner.Conn) owner.Action {
 			}
 			incrementOwnerNonce(s.nonce[:])
 			s.want = int(binary.BigEndian.Uint16(length))
-			if s.want <= 0 || s.want > ownerSSMaxPayload {
+			if s.want <= 0 || s.want > ownerSSMaxRequestPayload {
 				return s.fail("invalid-length")
 			}
 			s.wantLength = false
 		}
 		wireSize := s.want + s.decrypt.Overhead()
-		need := wireSize - len(s.recordWire)
-		var wire []byte
-		if need > 0 {
-			if conn.InboundBuffered() < need {
-				return owner.None
-			}
-			var err error
-			wire, err = conn.Next(need)
-			if err != nil {
-				return s.fail("read-payload")
-			}
-			addOwnerCounters(s.inboundReadCounters, len(wire))
+		wire, complete, err := s.readRequestWire(conn, &s.recordWire, wireSize)
+		if err != nil {
+			return s.fail("read-payload")
 		}
-		if len(s.recordWire) > 0 {
-			s.recordWire = append(s.recordWire, wire...)
-			wire = s.recordWire
+		if !complete {
+			return owner.None
 		}
 		plaintext, err := s.decrypt.Open(wire[:0], s.nonce[:], wire, nil)
 		s.recordWire = s.recordWire[:0]

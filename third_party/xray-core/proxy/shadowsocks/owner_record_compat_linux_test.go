@@ -145,3 +145,71 @@ func TestOwnerSSProtocolRecordAcrossOwnerWindows(t *testing.T) {
 		})
 	}
 }
+
+func TestOwnerSSRejectsOversizeAndInvalidTag(t *testing.T) {
+	for _, size := range []int{1, 4096, testSSProtocolMaxPayload, testSSProtocolMaxPayload + 1} {
+		for _, tamper := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d/tamper=%v", size, tamper), func(t *testing.T) {
+				payload := bytes.Repeat([]byte{0x5c}, size)
+				aead, wire := ownerTestEncryptedRecord(t, payload)
+				if tamper {
+					wire[len(wire)-1] ^= 1
+				}
+				reader := &ownerTCPReader{conn: bytes.NewReader(wire), auth: aead}
+				got, err := reader.readRecord()
+				invalid := tamper || size > testSSProtocolMaxPayload
+				if invalid && (err == nil || len(got) != 0) {
+					t.Fatal("invalid record accepted")
+				}
+				if !invalid && (err != nil || !bytes.Equal(got, payload)) {
+					t.Fatalf("legal record rejected: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func FuzzOwnerSSRecordCompatibility(f *testing.F) {
+	f.Add([]byte("record-compatibility"), uint16(1), byte(0))
+	f.Add(bytes.Repeat([]byte{0x71}, 16383), uint16(4096), byte(0))
+	f.Add(bytes.Repeat([]byte{0x3a}, 8192), uint16(31), byte(1))
+	f.Add([]byte("truncated-record"), uint16(7), byte(2))
+	f.Fuzz(func(t *testing.T, payload []byte, chunk uint16, mode byte) {
+		if len(payload) == 0 || len(payload) > testSSProtocolMaxPayload {
+			t.Skip()
+		}
+		aead, wire := ownerTestEncryptedRecord(t, payload)
+		if mode&1 != 0 {
+			wire[len(wire)-1] ^= 1
+		}
+		if mode&2 != 0 {
+			wire = wire[:len(wire)-1-int(chunk)%len(wire)]
+		}
+		window := 1 + int(chunk)%16384
+		in := &ssCompatWindowConn{ownerTestConn: ownerTestConn{input: wire}, window: window}
+		out := new(ownerTestConn)
+		flow := new(ownerTestFlow)
+		s := &ownerSSSession{decrypt: aead, wantLength: true, inbound: in, outbound: out, flow: flow}
+		defer s.idle.Stop()
+		action := owner.None
+		for n := 0; n < len(wire)+4 && len(in.input) > 0 && action == owner.None; n++ {
+			before := len(in.input)
+			action = s.processInbound(in)
+			if before == len(in.input) && action == owner.None {
+				t.Fatal("record made no progress")
+			}
+		}
+		if mode&3 != 0 {
+			if flow.uplink != 0 || out.output.Len() != 0 {
+				t.Fatal("invalid record forwarded or charged")
+			}
+			if len(wire) != 0 && action != owner.Close && s.OnReadClosed(owner.Inbound, in) != owner.Close {
+				t.Fatal("truncated record not rejected on EOF")
+			}
+			return
+		}
+		if action != owner.None || len(in.input) != 0 || !bytes.Equal(out.output.Bytes(), payload) || flow.uplink != int64(len(payload)) {
+			t.Fatal("legal fragmented record lost, changed or miscounted")
+		}
+	})
+}
