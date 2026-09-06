@@ -435,7 +435,9 @@ func TestAdvancedUringOwnerRelayHalfClose(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("owner session did not close")
 	}
-	if session.closeErr != nil || session.closeCalls.Load() != 1 {
+	// Graceful close can be authorized by the final send completion (nil) or
+	// the second read EOF (io.EOF). Both paths must close exactly once.
+	if (session.closeErr != nil && !errors.Is(session.closeErr, io.EOF)) || session.closeCalls.Load() != 1 {
 		t.Fatalf("close calls/error=%d/%v", session.closeCalls.Load(), session.closeErr)
 	}
 	// Observe natural per-session descriptor release before reactor shutdown
