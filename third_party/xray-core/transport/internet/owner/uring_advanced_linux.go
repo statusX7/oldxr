@@ -698,7 +698,14 @@ func (loop *advancedUringOwnerLoop) addSession(request advancedUringOwnerSetup) 
 		return err
 	}
 	session.handler.OnOpen(Outbound, session.endpoint[1].conn)
+	if !sessionOpenAllowed(session.handler) {
+		loop.beginClose(session, Outbound, net.ErrClosed)
+		return nil
+	}
 	session.handler.OnOpen(Inbound, session.endpoint[0].conn)
+	if !sessionOpenAllowed(session.handler) {
+		loop.beginClose(session, Inbound, net.ErrClosed)
+	}
 	return nil
 }
 

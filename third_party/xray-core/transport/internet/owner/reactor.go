@@ -101,6 +101,9 @@ func (eventHandler) OnOpen(conn gnet.Conn) ([]byte, gnet.Action) {
 		return nil, gnet.Close
 	}
 	endpoint.session.OnOpen(endpoint.role, owned)
+	if !sessionOpenAllowed(endpoint.session) {
+		return nil, gnet.Close
+	}
 	return nil, gnet.None
 }
 

@@ -263,10 +263,16 @@ func (s *Server) handleConnection(ctx context.Context, conn stat.Connection, dis
 					pending, buffered := takeOwnerBuffered(bodyReader)
 					if buffered {
 						flow = directLink.TakeFlow()
+						if flow == nil {
+							_ = directLink.Close()
+							cancel()
+							return newError("direct flow closed before owner transfer")
+						}
 						ownerSession := newOwnerSSSession(ownerReader, request, directLink, flow, sessionPolicy.Timeouts, pending, ownerInboundReads, ownerInboundWrites)
 						if ownerErr := owner.AdoptPair(ownerInbound, directLink.Connection, ownerSession); ownerErr != nil {
-							flow.Release()
-							ownerSession.flow = nil
+							if cleanupErr := ownerSession.adoption.Abort(); cleanupErr != nil {
+								newError("owner 接管失败后的连接清理未完成").Base(cleanupErr).WriteToLog(session.ExportIDToError(ctx))
+							}
 							_ = directLink.Close()
 							cancel()
 							return newError("failed to transfer Shadowsocks sockets to owner reactor").Base(ownerErr)

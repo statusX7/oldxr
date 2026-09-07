@@ -179,12 +179,16 @@ type DefaultDispatcher struct {
 }
 
 type userIO struct {
-	bucket          *rate.Limiter
-	speedLimited    bool
-	uplinkCounter   stats.Counter
-	downlinkCounter stats.Counter
-	runtime         *userFlowRuntime
-	releaseOnce     sync.Once
+	bucket            *rate.Limiter
+	speedLimited      bool
+	uplinkCounter     stats.Counter
+	downlinkCounter   stats.Counter
+	runtime           *userFlowRuntime
+	releaseOnce       sync.Once
+	shutdownMu        sync.Mutex
+	shutdownRequested bool
+	shutdownCallbacks []*shutdownCallback
+	registry          *userFlowRegistry
 }
 
 func (u *userIO) OwnerEligible() bool {
@@ -244,6 +248,9 @@ func (u *userIO) Release() {
 		if u.runtime != nil {
 			u.runtime.release()
 		}
+		if u.registry != nil {
+			u.registry.forgetFlow(u)
+		}
 	})
 }
 
@@ -251,6 +258,15 @@ func (d *DefaultDispatcher) getUserIO(ctx context.Context) (*userIO, error) {
 	result := new(userIO)
 	sessionInbound := session.InboundFromContext(ctx)
 	if sessionInbound == nil || sessionInbound.User == nil || len(sessionInbound.User.Email) == 0 {
+		runtime, allowed := d.userFlows.acquire("", "")
+		if !allowed {
+			return nil, newError("dispatcher is shutting down")
+		}
+		result.runtime = runtime
+		if !d.userFlows.trackFlow(result) {
+			result.Release()
+			return nil, newError("dispatcher is shutting down")
+		}
 		return result, nil
 	}
 
@@ -284,6 +300,9 @@ func (d *DefaultDispatcher) getUserIO(ctx context.Context) (*userIO, error) {
 		result.downlinkCounter, _ = getOrRegisterCounter(d.stats, name)
 	}
 
+	if !d.userFlows.trackFlow(result) {
+		return nil, newError("dispatcher is shutting down")
+	}
 	keepRuntime = true
 	return result, nil
 }
@@ -359,8 +378,10 @@ func (*DefaultDispatcher) Start() error {
 }
 
 // Close implements common.Closable.
-func (*DefaultDispatcher) Close() error {
-	return nil
+func (d *DefaultDispatcher) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return d.Shutdown(ctx)
 }
 
 func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network, sniffing session.SniffingRequest) (*transport.Link, *transport.Link, error) {
@@ -458,6 +479,16 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network, sn
 	lifecycle := newUserConnectionLifecycle(io, 2)
 	inboundLink.Writer = &lifecycleWriter{Writer: inboundLink.Writer, lifecycle: lifecycle}
 	outboundLink.Writer = &lifecycleWriter{Writer: outboundLink.Writer, lifecycle: lifecycle}
+	// Capture the owned endpoints, not mutable Link fields later replaced by
+	// sniffing. Shutdown interrupts waits before the last accounting pin drains.
+	inWriter, outWriter := inboundLink.Writer, outboundLink.Writer
+	io.OnShutdown(func() error {
+		common.Interrupt(inWriter)
+		common.Interrupt(outWriter)
+		common.Interrupt(uplinkReader)
+		common.Interrupt(downlinkReader)
+		return nil
+	})
 
 	return inboundLink, outboundLink, nil
 }
@@ -763,6 +794,19 @@ func (d *DefaultDispatcher) DispatchDirect(ctx context.Context, destination net.
 		directDispatchFailures.Add("user_io", 1)
 		return nil, input, err
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	userIO.OnShutdown(func() error {
+		cancel()
+		return nil
+	})
+	// Successful links inherit the inbound context; unsuccessful setup must
+	// release the child immediately instead of retaining it until connection idle.
+	setupComplete := false
+	defer func() {
+		if !setupComplete {
+			cancel()
+		}
+	}()
 
 	replayReader := input
 	sniffingRequest := content.SniffingRequest
@@ -821,6 +865,8 @@ func (d *DefaultDispatcher) DispatchDirect(ctx context.Context, destination net.
 	directLink.SetFlow(userIO)
 	directLink.Writer = d.wrapUserWriter(ctx, directLink.Writer, userIO.bucket, userIO.speedLimited, userIO.uplinkCounter, userIO.runtime)
 	directLink.Reader = d.wrapUserReader(ctx, directLink.Reader, userIO.bucket, userIO.speedLimited, userIO.downlinkCounter, userIO.runtime)
+	userIO.OnShutdown(directLink.CloseIfFlowOwned)
+	setupComplete = true
 	recordAccess(ctx, selection)
 	directDispatchSuccess.Add(1)
 	return directLink, replayReader, nil

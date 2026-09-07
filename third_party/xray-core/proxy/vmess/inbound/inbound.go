@@ -351,10 +351,16 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 								return newError("failed to prepare VMess owner response").Base(ownerErr)
 							}
 							flow = directLink.TakeFlow()
+							if flow == nil {
+								_ = directLink.Close()
+								cancel()
+								return newError("direct flow closed before owner transfer")
+							}
 							ownerSession := newOwnerVMessSession(ownerCodec, directLink, flow, sessionPolicy.Timeouts, pending, ownerCodec.TakeEncryptedBuffered(), ownerInboundReads, ownerInboundWrites)
 							if ownerErr := owner.AdoptPair(ownerInbound, directLink.Connection, ownerSession); ownerErr != nil {
-								flow.Release()
-								ownerSession.flow = nil
+								if cleanupErr := ownerSession.adoption.Abort(); cleanupErr != nil {
+									newError("owner 接管失败后的连接清理未完成").Base(cleanupErr).WriteToLog(session.ExportIDToError(ctx))
+								}
 								_ = directLink.Close()
 								cancel()
 								return newError("failed to transfer VMess sockets to owner reactor").Base(ownerErr)

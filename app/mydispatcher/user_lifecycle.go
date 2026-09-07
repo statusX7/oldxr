@@ -6,7 +6,8 @@ import (
 )
 
 type userFlowRuntime struct {
-	active atomic.Int64
+	active   atomic.Int64
+	registry *userFlowRegistry
 }
 
 func (r *userFlowRuntime) acquire() {
@@ -34,6 +35,9 @@ func (r *userFlowRuntime) release() {
 			return
 		}
 		if r.active.CompareAndSwap(active, active-1) {
+			if active == 1 && r.registry != nil {
+				r.registry.runtimeDrained(r)
+			}
 			return
 		}
 	}
@@ -45,8 +49,12 @@ type managedUserNode struct {
 }
 
 type userFlowRegistry struct {
-	mu    sync.Mutex
-	nodes map[string]*managedUserNode
+	mu            sync.Mutex
+	nodes         map[string]*managedUserNode
+	closing       bool
+	flows         map[*userIO]struct{}
+	runtimes      map[*userFlowRuntime]struct{}
+	shutdownFlows []*userIO
 }
 
 func (r *userFlowRegistry) node(tag string) *managedUserNode {
@@ -71,7 +79,7 @@ func (r *userFlowRegistry) register(tag string, emails []string) {
 	for _, email := range emails {
 		node.current[email] = struct{}{}
 		if node.runtime[email] == nil {
-			node.runtime[email] = new(userFlowRuntime)
+			node.runtime[email] = &userFlowRuntime{registry: r}
 		}
 	}
 }
@@ -83,7 +91,7 @@ func (r *userFlowRegistry) retire(tag string, emails []string) {
 	for _, email := range emails {
 		delete(node.current, email)
 		if node.runtime[email] == nil {
-			node.runtime[email] = new(userFlowRuntime)
+			node.runtime[email] = &userFlowRuntime{registry: r}
 		}
 	}
 }
@@ -91,11 +99,15 @@ func (r *userFlowRegistry) retire(tag string, emails []string) {
 func (r *userFlowRegistry) acquire(tag, email string) (*userFlowRuntime, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closing {
+		return nil, false
+	}
 	node := r.nodes[tag]
 	if node == nil {
 		// Inbounds not managed by a panel controller retain the legacy behavior.
-		runtime := new(userFlowRuntime)
+		runtime := &userFlowRuntime{registry: r}
 		runtime.acquire()
+		r.rememberRuntime(runtime)
 		return runtime, true
 	}
 	if _, ok := node.current[email]; !ok {
@@ -103,10 +115,11 @@ func (r *userFlowRegistry) acquire(tag, email string) (*userFlowRuntime, bool) {
 	}
 	runtime := node.runtime[email]
 	if runtime == nil {
-		runtime = new(userFlowRuntime)
+		runtime = &userFlowRuntime{registry: r}
 		node.runtime[email] = runtime
 	}
 	runtime.acquire()
+	r.rememberRuntime(runtime)
 	return runtime, true
 }
 

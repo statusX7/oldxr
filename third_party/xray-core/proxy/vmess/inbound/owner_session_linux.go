@@ -59,6 +59,7 @@ func takeVMessOwnerPlaintext(reader buf.Reader, codec *encoding.OwnerBodyCodec) 
 type ownerVMessSession struct {
 	codec    *encoding.OwnerBodyCodec
 	flow     transport.DirectFlow
+	adoption *owner.Adoption
 	timeouts policy.Timeout
 	idle     owner.IdleTimer
 
@@ -114,6 +115,7 @@ func newOwnerVMessSession(codec *encoding.OwnerBodyCodec, link *transport.Direct
 	return &ownerVMessSession{
 		codec:                 codec,
 		flow:                  flow,
+		adoption:              owner.NewAdoption(flow),
 		timeouts:              timeouts,
 		inboundReadCounters:   inboundRead,
 		inboundWriteCounters:  inboundWrite,
@@ -716,7 +718,14 @@ func (s *ownerVMessSession) processOutbound(conn owner.Conn) owner.Action {
 	return owner.None
 }
 
+func (s *ownerVMessSession) OwnerOpenAllowed() bool {
+	return s.adoption == nil || s.adoption.Allowed()
+}
+
 func (s *ownerVMessSession) OnOpen(role owner.Role, conn owner.Conn) {
+	if s.adoption != nil && !s.adoption.Open(conn.Close) {
+		return
+	}
 	// A failed first enrollment may close the session before its peer opens.
 	if s.closed {
 		_ = conn.Close()
@@ -753,6 +762,9 @@ func (s *ownerVMessSession) OnOpen(role owner.Role, conn owner.Conn) {
 }
 
 func (s *ownerVMessSession) OnTraffic(role owner.Role, conn owner.Conn) owner.Action {
+	if !s.OwnerOpenAllowed() {
+		return owner.Close
+	}
 	if s.closed {
 		return owner.Close
 	}
@@ -771,6 +783,9 @@ func (s *ownerVMessSession) OnTraffic(role owner.Role, conn owner.Conn) owner.Ac
 }
 
 func (s *ownerVMessSession) OnWritable(role owner.Role, _ owner.Conn) owner.Action {
+	if !s.OwnerOpenAllowed() {
+		return owner.Close
+	}
 	if s.closed {
 		return owner.Close
 	}
@@ -790,6 +805,9 @@ func (s *ownerVMessSession) OnWritable(role owner.Role, _ owner.Conn) owner.Acti
 }
 
 func (s *ownerVMessSession) OnReadClosed(role owner.Role, conn owner.Conn) owner.Action {
+	if !s.OwnerOpenAllowed() {
+		return owner.Close
+	}
 	if s.closed {
 		return owner.Close
 	}
@@ -834,7 +852,11 @@ func (s *ownerVMessSession) OnClose(role owner.Role, _ owner.Conn, _ error) {
 	s.pendingWire = nil
 	s.responseWire = nil
 	if s.flow != nil {
-		s.flow.Release()
+		if s.adoption != nil {
+			s.adoption.Release()
+		} else {
+			s.flow.Release()
+		}
 		s.flow = nil
 	}
 }

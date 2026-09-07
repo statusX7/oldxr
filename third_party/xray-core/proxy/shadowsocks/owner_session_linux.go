@@ -245,6 +245,7 @@ type ownerSSSession struct {
 	decrypt  cipher.AEAD
 	nonce    [12]byte
 	flow     transport.DirectFlow
+	adoption *owner.Adoption
 	timeouts policy.Timeout
 	idle     owner.IdleTimer
 
@@ -323,6 +324,7 @@ func newOwnerSSSession(reader *ownerTCPReader, request *protocol.RequestHeader, 
 		decrypt:               reader.auth,
 		nonce:                 reader.nonce,
 		flow:                  flow,
+		adoption:              owner.NewAdoption(flow),
 		timeouts:              timeouts,
 		inboundReadCounters:   inboundRead,
 		inboundWriteCounters:  inboundWrite,
@@ -395,7 +397,14 @@ func (s *ownerSSSession) finishWrites(action owner.Action) owner.Action {
 	return owner.None
 }
 
+func (s *ownerSSSession) OwnerOpenAllowed() bool {
+	return s.adoption == nil || s.adoption.Allowed()
+}
+
 func (s *ownerSSSession) OnOpen(role owner.Role, conn owner.Conn) {
+	if s.adoption != nil && !s.adoption.Open(conn.Close) {
+		return
+	}
 	// Enrollment callbacks can arrive after the peer has closed the session.
 	if s.closed {
 		_ = conn.Close()
@@ -854,6 +863,9 @@ func (s *ownerSSSession) processOutbound(conn owner.Conn) owner.Action {
 }
 
 func (s *ownerSSSession) OnTraffic(role owner.Role, conn owner.Conn) owner.Action {
+	if !s.OwnerOpenAllowed() {
+		return owner.Close
+	}
 	if s.closed {
 		return owner.Close
 	}
@@ -868,6 +880,9 @@ func (s *ownerSSSession) OnTraffic(role owner.Role, conn owner.Conn) owner.Actio
 }
 
 func (s *ownerSSSession) OnWritable(role owner.Role, _ owner.Conn) owner.Action {
+	if !s.OwnerOpenAllowed() {
+		return owner.Close
+	}
 	if s.closed {
 		return owner.Close
 	}
@@ -884,6 +899,9 @@ func (s *ownerSSSession) OnWritable(role owner.Role, _ owner.Conn) owner.Action 
 }
 
 func (s *ownerSSSession) OnReadClosed(role owner.Role, _ owner.Conn) owner.Action {
+	if !s.OwnerOpenAllowed() {
+		return owner.Close
+	}
 	if s.closed {
 		return owner.Close
 	}
@@ -936,7 +954,11 @@ func (s *ownerSSSession) OnClose(role owner.Role, _ owner.Conn, err error) {
 	s.recordWire = nil
 	s.responseWire = nil
 	if s.flow != nil {
-		s.flow.Release()
+		if s.adoption != nil {
+			s.adoption.Release()
+		} else {
+			s.flow.Release()
+		}
 		s.flow = nil
 	}
 }
