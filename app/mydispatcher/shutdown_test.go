@@ -3,6 +3,7 @@ package mydispatcher
 import (
 	"context"
 	"errors"
+	stdnet "net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -162,6 +163,21 @@ func TestShutdownKeepsCloseErrorAfterFlowRelease(t *testing.T) {
 		if err := d.Close(); !errors.Is(err, want) {
 			t.Fatalf("close=%v want preserved error", err)
 		}
+	}
+}
+
+func TestShutdownAcceptsAlreadyClosedSocket(t *testing.T) {
+	d, _ := newLifecycleTestDispatcher(t)
+	flow, err := d.getUserIO(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	flow.OnShutdown(func() error {
+		flow.Release()
+		return &stdnet.OpError{Op: "close", Net: "tcp", Err: stdnet.ErrClosed}
+	})
+	if err := d.Close(); err != nil {
+		t.Fatalf("already closed socket rejected: %v", err)
 	}
 }
 

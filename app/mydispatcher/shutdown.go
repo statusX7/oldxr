@@ -3,6 +3,7 @@ package mydispatcher
 import (
 	"context"
 	"errors"
+	"net"
 	"sync"
 	"time"
 )
@@ -63,6 +64,12 @@ func (c *shutdownCallback) attempt() (bool, error) {
 	c.running = true
 	c.mu.Unlock()
 	err := c.fn()
+	// Socket owners may win the close race before the shutdown callback runs.
+	// net.ErrClosed means the requested terminal state is already reached;
+	// preserve every other close error so shutdown cannot hide resource loss.
+	if errors.Is(err, net.ErrClosed) {
+		err = nil
+	}
 	c.mu.Lock()
 	c.err, c.done, c.running = err, err == nil, false
 	c.mu.Unlock()
