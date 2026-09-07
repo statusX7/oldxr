@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -61,6 +62,15 @@ func getConfig() *viper.Viper {
 	if err := config.ReadInConfig(); err != nil {
 		log.Panicf("Config file error: %s \n", err)
 	}
+	// Anchor backend-local state to the actual config, including the default
+	// ./config.yml path. Do not require any panel-side configuration changes.
+	configDir, err := filepath.Abs(filepath.Dir(config.ConfigFileUsed()))
+	if err != nil {
+		log.Panicf("无法定位后端配置目录：%v", err)
+	}
+	if err := os.Setenv("XRAY_LOCATION_CONFIG", configDir); err != nil {
+		log.Panic(err)
+	}
 
 	config.WatchConfig() // Watch the config
 
@@ -77,6 +87,14 @@ func startDebugServer() {
 			log.Printf("调试端点启动失败：%v", err)
 		}
 	}()
+}
+
+func closeBackend(backend interface{ Close() error }) int {
+	if err := backend.Close(); err != nil {
+		log.Printf("后端退出未完成，待报流量未获得完整保存保证：%v", err)
+		return 1
+	}
+	return 0
 }
 
 func main() {
@@ -100,7 +118,10 @@ func main() {
 		if time.Now().After(lastTime.Add(3 * time.Second)) {
 			// Hot reload function
 			fmt.Println("Config file changed:", e.Name)
-			p.Close()
+			if err := p.Close(); err != nil {
+				log.Printf("后端停止未完成，暂不加载新配置：%v", err)
+				return
+			}
 			// Delete old instance and trigger GC
 			runtime.GC()
 			if err := config.Unmarshal(panelConfig); err != nil {
@@ -111,7 +132,11 @@ func main() {
 		}
 	})
 	p.Start()
-	defer p.Close()
+	defer func() {
+		if code := closeBackend(p); code != 0 {
+			os.Exit(code)
+		}
+	}()
 
 	// Explicitly triggering GC to remove garbage from config loading.
 	runtime.GC()

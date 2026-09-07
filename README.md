@@ -12,6 +12,8 @@ bash <(curl -Ls https://raw.githubusercontent.com/statusX7/oldxr/v1.1.0/install.
 
 提供 Go 1.27.0 构建的 Linux amd64、arm64 资产与 SHA256 校验文件。amd64 使用 GOAMD64=v1；arm64 为交叉构建，未完成实机稳定性验证。
 
+服务需要在配置文件所在目录保存私有运行状态（默认 `.traffic/`）。自定义非 root 服务账户时，请确保该目录可写；也可通过可选配置 `TrafficStateDir` 指定独立目录。已有配置无需增加字段。
+
 ## 兼容范围
 
 - V2Board 1.6.0 legacy API

@@ -28,28 +28,29 @@ type LimitInfo struct {
 }
 
 type Controller struct {
-	server        *core.Instance
-	config        *Config
-	clientInfo    api.ClientInfo
-	apiClient     api.API
-	nodeInfo      *api.NodeInfo
-	Tag           string
-	userList      *[]api.UserInfo
-	tasks         []periodicTask
-	limitedUsers  map[api.UserInfo]LimitInfo
-	warnedUsers   map[api.UserInfo]int
-	retiringUsers map[retiringUserKey]retiringUser
-	stateMu       sync.RWMutex
-	monitorMu     sync.Mutex
-	monitorWG     sync.WaitGroup
-	monitorClosed bool
-	taskStartWG   sync.WaitGroup
-	panelType     string
-	ibm           inbound.Manager
-	obm           outbound.Manager
-	stm           stats.Manager
-	dispatcher    *mydispatcher.DefaultDispatcher
-	startAt       time.Time
+	server         *core.Instance
+	config         *Config
+	clientInfo     api.ClientInfo
+	apiClient      api.API
+	nodeInfo       *api.NodeInfo
+	Tag            string
+	userList       *[]api.UserInfo
+	tasks          []periodicTask
+	limitedUsers   map[api.UserInfo]LimitInfo
+	warnedUsers    map[api.UserInfo]int
+	retiringUsers  map[retiringUserKey]retiringUser
+	stateMu        sync.RWMutex
+	monitorMu      sync.Mutex
+	monitorWG      sync.WaitGroup
+	monitorClosed  bool
+	taskStartWG    sync.WaitGroup
+	trafficJournal *trafficJournal // accessed by the traffic monitor, then by shutdown after Close
+	panelType      string
+	ibm            inbound.Manager
+	obm            outbound.Manager
+	stm            stats.Manager
+	dispatcher     *mydispatcher.DefaultDispatcher
+	startAt        time.Time
 }
 
 type periodicTask struct {
@@ -637,7 +638,14 @@ func (c *Controller) userInfoMonitor() (err error) {
 		}
 	}
 	reportSucceeded := true
-	if len(userTraffic) > 0 {
+	if !c.config.DisableUploadTraffic && c.trafficJournal != nil {
+		if err := c.trafficJournal.report(c.apiClient); err != nil {
+			log.Print("后端保留流量尚未确认，将在下个周期重试")
+			restoreTraffic(trafficDeltas)
+			reportSucceeded = false
+		}
+	}
+	if reportSucceeded && len(userTraffic) > 0 {
 		if err := flushUserTraffic(c.apiClient, c.config.DisableUploadTraffic, userTraffic, trafficDeltas); err != nil {
 			log.Print(err)
 			reportSucceeded = false

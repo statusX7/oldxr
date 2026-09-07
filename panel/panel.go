@@ -1,10 +1,14 @@
 package panel
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"os"
+	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/XrayR-project/XrayR/api/newV2board"
 	"github.com/XrayR-project/XrayR/app/mydispatcher"
@@ -13,8 +17,10 @@ import (
 	"github.com/r3labs/diff/v2"
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/app/stats"
+	"github.com/xtls/xray-core/common/platform"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/infra/conf"
 
 	"github.com/XrayR-project/XrayR/api"
@@ -191,7 +197,6 @@ func (p *Panel) Start() {
 		default:
 			log.Panicf("Unsupport panel type: %s", nodeConfig.PanelType)
 		}
-		var controllerService service.Service
 		// Register controller service
 		controllerConfig := getDefaultControllerConfig()
 		if nodeConfig.ControllerConfig != nil {
@@ -199,7 +204,14 @@ func (p *Panel) Start() {
 				log.Panicf("Read Controller Config Failed")
 			}
 		}
-		controllerService = controller.New(server, apiClient, controllerConfig, nodeConfig.PanelType)
+		controllerService := controller.New(server, apiClient, controllerConfig, nodeConfig.PanelType)
+		stateDir := p.panelConfig.TrafficStateDir
+		if stateDir == "" {
+			stateDir = filepath.Join(filepath.Dir(platform.GetConfigurationPath()), ".traffic")
+		}
+		if err := controllerService.OpenTrafficState(stateDir); err != nil {
+			log.Panicf("后端流量状态初始化失败：%v", err)
+		}
 		p.Service = append(p.Service, controllerService)
 
 	}
@@ -216,19 +228,51 @@ func (p *Panel) Start() {
 }
 
 // Close the panel
-func (p *Panel) Close() {
+func (p *Panel) Close() error {
 	p.access.Lock()
 	defer p.access.Unlock()
+	if p.Server == nil {
+		return nil
+	}
 	for _, s := range p.Service {
-		err := s.Close()
-		if err != nil {
-			log.Panicf("Panel Close fialed: %s", err)
+		if err := s.Close(); err != nil {
+			return err
+		}
+	}
+	// Keep the stats/core alive until no admitted connection can add late bytes.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	err := p.Server.GetFeature(routing.DispatcherType()).(*mydispatcher.DefaultDispatcher).Shutdown(ctx)
+	cancel()
+	if err != nil {
+		return err
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var errs []error
+	for _, s := range p.Service {
+		if c, ok := s.(*controller.Controller); ok {
+			if err := c.FlushTrafficOnShutdown(ctx); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	if err := p.Server.Close(); err != nil {
+		return err
+	}
+	for _, s := range p.Service {
+		if c, ok := s.(*controller.Controller); ok {
+			if err := c.CloseTrafficState(); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	p.Service = nil
-	p.Server.Close()
+	p.Server = nil
 	p.Running = false
-	return
+	return errors.Join(errs...)
 }
 
 func parseConnectionConfig(c *ConnectionConfig) (policy *conf.Policy) {

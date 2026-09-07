@@ -2,6 +2,7 @@ package v2board
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -293,6 +294,12 @@ func (c *APIClient) fetchUserListLocked() (UserList *[]api.UserInfo, unchanged b
 
 // ReportUserTraffic reports the user traffic
 func (c *APIClient) ReportUserTraffic(userTraffic *[]api.UserTraffic) error {
+	return c.ReportUserTrafficContext(context.Background(), userTraffic)
+}
+
+// ReportUserTrafficContext keeps the legacy wire format while allowing a
+// bounded final submission during controlled backend shutdown.
+func (c *APIClient) ReportUserTrafficContext(ctx context.Context, userTraffic *[]api.UserTraffic) error {
 	var path string
 	switch c.NodeType {
 	case "V2ray":
@@ -312,6 +319,7 @@ func (c *APIClient) ReportUserTraffic(userTraffic *[]api.UserTraffic) error {
 	}
 
 	res, err := c.client.R().
+		SetContext(ctx).
 		SetQueryParam("node_id", strconv.Itoa(c.NodeID)).
 		SetBody(data).
 		ForceContentType("application/json").
