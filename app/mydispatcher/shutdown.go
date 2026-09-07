@@ -67,13 +67,35 @@ func (c *shutdownCallback) attempt() (bool, error) {
 	// Socket owners may win the close race before the shutdown callback runs.
 	// net.ErrClosed means the requested terminal state is already reached;
 	// preserve every other close error so shutdown cannot hide resource loss.
-	if errors.Is(err, net.ErrClosed) {
+	if isOnlyNetClosed(err) {
 		err = nil
 	}
 	c.mu.Lock()
 	c.err, c.done, c.running = err, err == nil, false
 	c.mu.Unlock()
 	return err == nil, err
+}
+
+func isOnlyNetClosed(err error) bool {
+	if err == nil {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		children := joined.Unwrap()
+		if len(children) == 0 {
+			return false
+		}
+		for _, child := range children {
+			if !isOnlyNetClosed(child) {
+				return false
+			}
+		}
+		return true
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		return isOnlyNetClosed(wrapped.Unwrap())
+	}
+	return err == net.ErrClosed
 }
 
 func (u *userIO) OnShutdown(close func() error) {

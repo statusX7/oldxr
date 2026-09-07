@@ -181,6 +181,22 @@ func TestShutdownAcceptsAlreadyClosedSocket(t *testing.T) {
 	}
 }
 
+func TestShutdownPreservesErrorJoinedWithClosedSocket(t *testing.T) {
+	d, _ := newLifecycleTestDispatcher(t)
+	flow, err := d.getUserIO(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := errors.New("persistent close failure")
+	flow.OnShutdown(func() error {
+		flow.Release()
+		return errors.Join(&stdnet.OpError{Op: "close", Net: "tcp", Err: stdnet.ErrClosed}, want)
+	})
+	if err := d.Close(); !errors.Is(err, want) {
+		t.Fatalf("joined close error = %v, want %v", err, want)
+	}
+}
+
 func TestShutdownRegistrationAndReleaseRace(t *testing.T) {
 	for iteration := 0; iteration < 50; iteration++ {
 		d, _ := newLifecycleTestDispatcher(t)
