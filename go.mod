@@ -1,6 +1,6 @@
 module github.com/XrayR-project/XrayR
 
-go 1.20
+go 1.23
 
 require (
 	github.com/bitly/go-simplejson v0.5.0
@@ -23,7 +23,7 @@ require (
 	golang.org/x/crypto v0.6.0
 	golang.org/x/net v0.7.0
 	golang.org/x/time v0.3.0
-	google.golang.org/protobuf v1.28.1
+	google.golang.org/protobuf v1.36.12
 )
 
 require (
